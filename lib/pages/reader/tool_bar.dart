@@ -1,7 +1,7 @@
 part of pica_reader;
 
 extension ToolBar on ComicReadingPage {
-  bool get isReversed => appdata.settings[9] == "2" || appdata.settings[9] == "6";
+  bool get isReversed => appdata.readingMethod == "2" || appdata.readingMethod == "6";
 
   ///构建底部工具栏
   Widget buildBottomToolBar(
@@ -291,7 +291,7 @@ extension ToolBar on ComicReadingPage {
       ComicReadingPageLogic logic, BuildContext context) sync* {
     if (context.width > context.height &&
         appdata.appSettings.showButtonsInReader) {
-      if (appdata.settings[9] != "4" &&
+      if (appdata.readingMethod != "4" &&
           logic.readingMethod != ReadingMethod.topToBottom) {
         yield Positioned(
           left: 12,
@@ -314,7 +314,7 @@ extension ToolBar on ComicReadingPage {
           ),
         );
       }
-      if (appdata.settings[9] != "4" &&
+      if (appdata.readingMethod != "4" &&
           logic.readingMethod != ReadingMethod.topToBottom) {
         yield Positioned(
           right: 12,
@@ -503,8 +503,9 @@ class _TranslationIcon extends StatelessWidget {
       Icons.translate,
       color: logic.translateAll ? Theme.of(context).colorScheme.primary : null,
     );
-    var batch = logic.translationBatch;
-    if (batch == null) return icon;
+    var task = logic.translationTask;
+    if (task == null) return icon;
+    var batch = task.batch;
     return ListenableBuilder(
       listenable: batch,
       builder: (context, _) {

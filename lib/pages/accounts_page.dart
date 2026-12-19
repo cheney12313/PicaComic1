@@ -128,11 +128,23 @@ class AccountsPage extends StatelessWidget {
         }
         yield ListTile(
           title: Text("退出登录".tl),
+          subtitle: Text("退出后需重新输入账号密码".tl),
           onTap: () {
-            element.data["account"] = null;
-            element.account?.logout();
-            element.saveData();
-            logic.update();
+            showConfirmDialog(
+              context,
+              "退出登录".tl,
+              "确定要退出 @a 的登录吗？".tlParams({"a": element.name.tl}),
+              () {
+                element.data["account"] = null;
+                element.account?.logout();
+                element.saveData();
+                logic.update();
+                showToast(
+                  message: "已退出 @a 的登录".tlParams({"a": element.name.tl}),
+                  icon: const Icon(Icons.logout),
+                );
+              },
+            );
           },
           trailing: const Icon(Icons.logout),
         );

@@ -118,11 +118,18 @@ class TranslatorPreset {
 
 const translatorPresets = [
   TranslatorPreset('Google 翻译（免 Key）', TranslatorKind.google, '', ''),
+  // 主流官方
   TranslatorPreset('OpenAI', TranslatorKind.openai,
       'https://api.openai.com/v1', 'gpt-4o-mini'),
-  TranslatorPreset(
-      'Claude', TranslatorKind.anthropic, '', 'claude-opus-5-5'),
-  TranslatorPreset('Gemini', TranslatorKind.gemini, '', 'gemini-2.5-flash'),
+  TranslatorPreset('Claude', TranslatorKind.anthropic,
+      'https://api.anthropic.com', 'claude-opus-5-5'),
+  TranslatorPreset('Gemini', TranslatorKind.gemini,
+      'https://generativelanguage.googleapis.com', 'gemini-2.5-flash'),
+  TranslatorPreset('xAI (Grok)', TranslatorKind.openai,
+      'https://api.x.ai/v1', ''),
+  TranslatorPreset('Mistral', TranslatorKind.openai,
+      'https://api.mistral.ai/v1', ''),
+  // 国内模型厂商
   TranslatorPreset('DeepSeek', TranslatorKind.openai,
       'https://api.deepseek.com/v1', 'deepseek-chat'),
   TranslatorPreset('通义千问', TranslatorKind.openai,
@@ -131,14 +138,46 @@ const translatorPresets = [
       'https://open.bigmodel.cn/api/paas/v4', 'glm-4-flash'),
   TranslatorPreset('Kimi', TranslatorKind.openai,
       'https://api.moonshot.cn/v1', 'moonshot-v1-8k'),
-  TranslatorPreset('豆包', TranslatorKind.openai,
+  TranslatorPreset('豆包（火山引擎）', TranslatorKind.openai,
       'https://ark.cn-beijing.volces.com/api/v3', ''),
+  TranslatorPreset('腾讯混元', TranslatorKind.openai,
+      'https://api.hunyuan.cloud.tencent.com/v1', ''),
+  TranslatorPreset('百度千帆', TranslatorKind.openai,
+      'https://qianfan.baidubce.com/v2', ''),
+  TranslatorPreset('讯飞星火', TranslatorKind.openai,
+      'https://spark-api-open.xf-yun.com/v1', ''),
+  TranslatorPreset('MiniMax（国内）', TranslatorKind.openai,
+      'https://api.minimaxi.com/v1', ''),
+  TranslatorPreset('MiniMax（国际）', TranslatorKind.openai,
+      'https://api.minimax.io/v1', ''),
+  TranslatorPreset('零一万物', TranslatorKind.openai,
+      'https://api.lingyiwanwu.com/v1', ''),
+  TranslatorPreset('阶跃星辰', TranslatorKind.openai,
+      'https://api.stepfun.com/v1', ''),
+  TranslatorPreset('百川智能', TranslatorKind.openai,
+      'https://api.baichuan-ai.com/v1', ''),
+  // 聚合与推理平台
   TranslatorPreset('硅基流动', TranslatorKind.openai,
       'https://api.siliconflow.cn/v1', 'Qwen/Qwen2.5-7B-Instruct'),
+  TranslatorPreset('魔搭 ModelScope', TranslatorKind.openai,
+      'https://api-inference.modelscope.cn/v1', ''),
   TranslatorPreset('OpenRouter', TranslatorKind.openai,
       'https://openrouter.ai/api/v1', ''),
+  TranslatorPreset('Groq', TranslatorKind.openai,
+      'https://api.groq.com/openai/v1', ''),
+  TranslatorPreset('Cerebras', TranslatorKind.openai,
+      'https://api.cerebras.ai/v1', ''),
+  TranslatorPreset('Together AI', TranslatorKind.openai,
+      'https://api.together.xyz/v1', ''),
+  TranslatorPreset('Fireworks AI', TranslatorKind.openai,
+      'https://api.fireworks.ai/inference/v1', ''),
+  TranslatorPreset('NVIDIA NIM', TranslatorKind.openai,
+      'https://integrate.api.nvidia.com/v1', ''),
+  // 本机与自定义
   TranslatorPreset('Ollama（本机）', TranslatorKind.openai,
       'http://127.0.0.1:11434/v1', ''),
+  TranslatorPreset('LM Studio（本机）', TranslatorKind.openai,
+      'http://127.0.0.1:1234/v1', ''),
   TranslatorPreset('自定义（OpenAI 兼容）', TranslatorKind.openai, '', ''),
 ];
 
@@ -234,9 +273,29 @@ class Translator {
 
   /// Translates [lines] into [target]. The result has one entry per line, in
   /// the same order.
+  ///
+  /// Rate limits and network hiccups are retried once: a page flipping past
+  /// is a bad moment to give up, and the second try is usually answered.
   Future<List<String>> translate(
       List<String> lines, TargetLanguage target) async {
     if (lines.isEmpty) return const [];
+    for (var attempt = 0;; attempt++) {
+      try {
+        return await _translateOnce(lines, target);
+      } on TranslationException catch (e) {
+        if (attempt >= 1 || !_worthRetry(e.failure)) rethrow;
+        await Future.delayed(const Duration(milliseconds: 1200));
+      }
+    }
+  }
+
+  /// A refusal or a wrong key will not get better by asking again.
+  static bool _worthRetry(TranslationFailure failure) =>
+      failure == TranslationFailure.rateLimited ||
+      failure == TranslationFailure.other;
+
+  Future<List<String>> _translateOnce(
+      List<String> lines, TargetLanguage target) async {
     await setNetworkProxy();
     try {
       if (provider.kind == TranslatorKind.google) {
@@ -252,6 +311,28 @@ class Translator {
       return parseTranslations(answer, lines.length);
     } on DioException catch (e) {
       throw _fromDio(e);
+    }
+  }
+
+  /// Checks whether this provider's model can actually be called right now.
+  /// Returns `null` on success, or a short error label such as `HTTP 404`.
+  Future<String?> probeModel() async {
+    try {
+      await _translateOnce(const ['Hi'], TargetLanguage.of('zh'));
+      return null;
+    } on TranslationException catch (e) {
+      final statusMatch = RegExp(r'HTTP \d+').firstMatch(e.message);
+      if (statusMatch != null) return statusMatch.group(0)!;
+      return switch (e.failure) {
+        TranslationFailure.notFound => 'HTTP 404',
+        TranslationFailure.unauthorized => 'HTTP 401/403',
+        TranslationFailure.rateLimited => 'HTTP 429',
+        TranslationFailure.refused => '已拒绝',
+        TranslationFailure.badAnswer => '格式不符',
+        TranslationFailure.other => '请求失败',
+      };
+    } catch (_) {
+      return '请求失败';
     }
   }
 
@@ -277,9 +358,14 @@ class Translator {
               '${_base('https://generativelanguage.googleapis.com')}'
               '/v1beta/models?pageSize=200',
               options: Options(headers: {'x-goog-api-key': provider.key}));
+          final rawModels = _json(res.data)['models'];
           return [
-            for (var name in _ids(_json(res.data)['models'], 'name'))
-              name.replaceFirst('models/', ''),
+            if (rawModels is List)
+              for (final item in rawModels)
+                if (item is Map &&
+                    item['name'] is String &&
+                    _supportsGenerateContent(item['supportedGenerationMethods']))
+                  (item['name'] as String).replaceFirst('models/', ''),
           ];
       }
     } on DioException catch (e) {
@@ -290,7 +376,10 @@ class Translator {
   // ------------------------------------------------------------ services
 
   /// Requests carry an API key, so they do not go through the logging client.
-  Dio _dio() => plainDio(BaseOptions(
+  /// 复用同一个 client：每页新建 Dio 会重新做 TLS 握手，一页多花上百毫秒。
+  static Dio? _sharedDio;
+
+  Dio _dio() => _sharedDio ??= plainDio(BaseOptions(
         connectTimeout: const Duration(seconds: 15),
         receiveTimeout: const Duration(seconds: 120),
         sendTimeout: const Duration(seconds: 30),
@@ -335,17 +424,32 @@ class Translator {
       };
 
   Future<String> _openai(String system, String user) async {
-    var res = await _dio().post<dynamic>(
-      '${openAiBase(provider.url)}/chat/completions',
-      options: Options(headers: _openAiHeaders()),
-      data: {
-        'model': provider.model,
-        'messages': [
-          {'role': 'system', 'content': system},
-          {'role': 'user', 'content': user},
-        ],
-      },
-    );
+    Future<Response<dynamic>> send({bool limitTokens = true}) =>
+        _dio().post<dynamic>(
+          '${openAiBase(provider.url)}/chat/completions',
+          options: Options(headers: _openAiHeaders()),
+          data: {
+            'model': provider.model,
+            'messages': [
+              {'role': 'system', 'content': system},
+              {'role': 'user', 'content': user},
+            ],
+            // 不写上限时服务端常按 4096 截断，长页会少几条译文
+            if (limitTokens) 'max_tokens': _maxTokens,
+          },
+        );
+    Response<dynamic> res;
+    try {
+      res = await send();
+    } on DioException catch (e) {
+      // 新模型只认 max_completion_tokens，或不收这个字段；去掉再来一次
+      if (e.response?.statusCode == 400 &&
+          '${e.response?.data}'.contains('max_tokens')) {
+        res = await send(limitTokens: false);
+      } else {
+        rethrow;
+      }
+    }
     var choice = _first(_json(res.data)['choices']);
     if (choice == null) {
       throw TranslationException(
@@ -354,6 +458,10 @@ class Translator {
     if (choice['finish_reason'] == 'content_filter') {
       throw TranslationException(
           TranslationFailure.refused, 'blocked by the content filter');
+    }
+    if (choice['finish_reason'] == 'length') {
+      throw TranslationException(
+          TranslationFailure.badAnswer, 'the answer was cut off');
     }
     var message = choice['message'];
     if (message is Map && message['refusal'] is String) {
@@ -456,6 +564,10 @@ class Translator {
 
   /// One request per line, a few at a time: the service answers one text per
   /// request, which keeps every line matched to its translation.
+  ///
+  /// Two at a time: the caller already runs a couple of pages in parallel, and
+  /// the keyless endpoint starts answering 429 when a page's worth of lines
+  /// arrives at once.
   Future<List<String>> _google(
       List<String> lines, TargetLanguage target) async {
     var dio = _dio();
@@ -478,7 +590,7 @@ class Translator {
       }
     }
 
-    await Future.wait([for (var i = 0; i < 4; i++) worker()]);
+    await Future.wait([for (var i = 0; i < 2; i++) worker()]);
     return results;
   }
 
@@ -549,6 +661,11 @@ class Translator {
       list is List && list.isNotEmpty && list.first is Map
           ? list.first as Map
           : null;
+
+  static bool _supportsGenerateContent(Object? methods) {
+    if (methods is! List) return true;
+    return methods.contains('generateContent');
+  }
 
   static List<String> _ids(Object? list, String field) => [
         if (list is List)

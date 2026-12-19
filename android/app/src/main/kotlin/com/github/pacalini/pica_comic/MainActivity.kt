@@ -1,5 +1,6 @@
 package com.github.pacalini.pica_comic
 
+import android.graphics.Bitmap
 import android.os.Build
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -8,19 +9,27 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugins.GeneratedPluginRegistrant
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Environment
+import android.os.PowerManager
 import android.Manifest
 import androidx.core.content.ContextCompat
 import com.google.android.gms.common.GoogleApiAvailability
 import java.io.File
+import java.io.ByteArrayOutputStream
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 
 class MainActivity: FlutterFragmentActivity() {
     var volumeListen = VolumeListen()
     var listening = false
+
+    // 导入导出用的 partial wakelock。FLAG_KEEP_SCREEN_ON 只挡自动熄屏,
+    // 用户手动按电源键就失效了, 屏幕一黑设备挂起, 解压/压缩会被冻在半路。
+    private var ioWakeLock: PowerManager.WakeLock? = null
 
     // 导入备份：自己起 SAF 选择器并复制到缓存，复制阶段要回传字节进度。
     // 这里只能有一个进行中的选择，重复调用直接拒绝。
@@ -36,6 +45,7 @@ class MainActivity: FlutterFragmentActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         GeneratedPluginRegistrant.registerWith(flutterEngine)
+        registerImageEncodeChannel(flutterEngine)
 
         val channel = EventChannel(flutterEngine.dartExecutor.binaryMessenger, "com.github.pacalini.pica_comic/volume")
         channel.setStreamHandler(
@@ -79,6 +89,28 @@ class MainActivity: FlutterFragmentActivity() {
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             else
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+
+        // 长任务(导入/导出)防止设备休眠
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger,"pica_comic/ioKeepAwake").setMethodCallHandler{
+                call, res ->
+            when(call.method){
+                "acquire" -> {
+                    if(ioWakeLock == null){
+                        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                        ioWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pica:io")
+                        ioWakeLock?.setReferenceCounted(false)
+                    }
+                    // 兜底超时: Dart 侧异常退出时也能自动放开, 不会一直耗电
+                    ioWakeLock?.acquire(60 * 60 * 1000L)
+                    res.success(true)
+                }
+                "release" -> {
+                    ioWakeLock?.let{ if(it.isHeld) it.release() }
+                    res.success(true)
+                }
+                else -> res.success(false)
+            }
         }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger,"pica_comic/playServer").setMethodCallHandler{
@@ -265,6 +297,50 @@ class MainActivity: FlutterFragmentActivity() {
         }else{
             "No Proxy"
         }
+    }
+
+    override fun onDestroy() {
+        ioWakeLock?.let { if (it.isHeld) it.release() }
+        super.onDestroy()
+    }
+
+    /// 图片翻译合成页用系统编码器转 JPEG：skia 的 PNG 编码一张细节多的页面
+    /// 要 300ms 以上，这里同样的图只要几十毫秒。
+    private fun registerImageEncodeChannel(engine: FlutterEngine) {
+        MethodChannel(engine.dartExecutor.binaryMessenger, "pica_comic/imageEncode")
+            .setMethodCallHandler { call, result ->
+                if (call.method != "encodeJpeg") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val rgba = call.argument<ByteArray>("rgba")
+                val width = call.argument<Int>("width") ?: 0
+                val height = call.argument<Int>("height") ?: 0
+                val quality = call.argument<Int>("quality") ?: 98
+                if (rgba == null || width <= 0 || height <= 0 ||
+                    rgba.size < width * height * 4) {
+                    result.error("bad_args", "invalid image buffer", null)
+                    return@setMethodCallHandler
+                }
+                try {
+                    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                    try {
+                        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
+                        val out = ByteArrayOutputStream(width * height / 8)
+                        bitmap.compress(
+                            Bitmap.CompressFormat.JPEG,
+                            quality.coerceIn(1, 100),
+                            out
+                        )
+                        result.success(out.toByteArray())
+                    } finally {
+                        bitmap.recycle()
+                    }
+                } catch (e: Throwable) {
+                    // 内存不够或编码失败时让 Dart 侧退回 PNG
+                    result.error("encode_failed", e.message, null)
+                }
+            }
     }
 }
 

@@ -30,8 +30,15 @@ class Webdav {
 
   static bool _haveWaitingTask = false;
 
+  /// 批量导入期间置 true：逐条写入不再触发云端同步。
+  /// 同步一次会先把整包导出（GB 级要几分钟）再上传，导入时被逐条触发是灾难。
+  static bool muted = false;
+
   /// Sync current data to webdav server. Return true if success.
   static Future<bool> uploadData([String? config]) async {
+    if (muted) {
+      return true;
+    }
     if (_haveWaitingTask) {
       return true;
     }
@@ -80,8 +87,19 @@ class Webdav {
           }
         }
       }
-      await client.writeFromFile(await exportDataToFile(false, "${App.cachePath}/userdata.picadata"),
-          "${configs[3]}${appdata.settings[46]}.picadata");
+      // TEMP(perf): 同步会先整包导出再上传，导入过程中被误触发会平白多花几分钟，
+      // 这里把两段耗时记下来（长期保留也无害）。测完可删掉 Export 那行。
+      final exportWatch = Stopwatch()..start();
+      final exported =
+          await exportDataToFile(false, "${App.cachePath}/userdata.picadata");
+      final exportMs = exportWatch.elapsedMilliseconds;
+      await client.writeFromFile(
+          exported, "${configs[3]}${appdata.settings[46]}.picadata");
+      exportWatch.stop();
+      LogManager.addLog(
+          LogLevel.info,
+          "Perf/Webdav",
+          "导出 $exportMs ms, 上传 ${exportWatch.elapsedMilliseconds - exportMs} ms");
     } catch (e, s) {
       LogManager.addLog(LogLevel.error, "Sync",
           "Failed to upload data to webdav server.\n$e\n$s");

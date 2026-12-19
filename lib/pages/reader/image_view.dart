@@ -71,9 +71,9 @@ extension ImageExt on ComicReadingPage {
       return PhotoViewGallery.builder(
         backgroundDecoration: decoration,
         key: Key(logic.readingMethod.index.toString()),
-        reverse: appdata.settings[9] == "2",
+        reverse: appdata.readingMethod == "2",
         scrollDirection:
-            appdata.settings[9] != "3" ? Axis.horizontal : Axis.vertical,
+            appdata.readingMethod != "3" ? Axis.horizontal : Axis.vertical,
         itemCount: logic.urls.length + 2,
         builder: (BuildContext context, int index) {
           ImageProvider? imageProvider;
@@ -294,9 +294,9 @@ extension ImageExt on ComicReadingPage {
 
     Widget body;
 
-    if (["1", "2", "3"].contains(appdata.settings[9])) {
+    if (["1", "2", "3"].contains(appdata.readingMethod)) {
       body = buildType123();
-    } else if (appdata.settings[9] == "4") {
+    } else if (appdata.readingMethod == "4") {
       logic.photoViewControllers[0] ??= PhotoViewController();
       body = PhotoView.customChild(
           backgroundDecoration: decoration,

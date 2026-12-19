@@ -39,7 +39,10 @@ class _ReadingSettingsState extends State<ReadingSettings> {
   bool useVolumeKeyChangePage = appdata.settings[7] == "1";
   bool keepScreenOn = appdata.settings[14] == "1";
   bool lowBrightness = appdata.settings[18] == "1";
-  var value = int.parse(appdata.settings[9]);
+  var value = int.parse(appdata.readingMethod);
+
+  /// 这本漫画是否已有单独的阅读方式 (有的话默认保持"只改这本")
+  bool onlyThisComic = appdata.sessionReadingMethod != null;
   int i = 0;
   double opacityLevel = 1.0;
 
@@ -67,14 +70,14 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               "从上至下(连续)".tl,
               "双页".tl,
               "双页(反向)".tl
-            ][int.parse(appdata.settings[9]) - 1]),
+            ][int.parse(appdata.readingMethod) - 1]),
             trailing: const Icon(Icons.arrow_right),
             onTap: () => setState(() {
               i = 1;
             }),
           ),
-          if (appdata.settings[9] == "5" ||
-              appdata.settings[9] == "6")
+          if (appdata.readingMethod == "5" ||
+              appdata.readingMethod == "6")
             ListTile(
               leading: const Icon(Icons.auto_awesome_motion),
               title: Text("首页显示单张图片".tl),
@@ -448,9 +451,18 @@ class _ReadingSettingsState extends State<ReadingSettings> {
   void setValue(int i) {
     App.globalBack();
     value = i;
-    appdata.settings[9] = value.toString();
-    appdata.writeData();
     var logic = StateController.find<ComicReadingPageLogic>();
+    if (onlyThisComic) {
+      // 只改这本漫画: 记住覆盖值, 其他漫画仍按全局设置
+      appdata.setComicReadingMethod(
+          logic.data.sourceKey, logic.data.id, value.toString());
+      showToast(message: "已只对这本漫画生效".tl);
+    } else {
+      // 清除这本漫画的单独设置, 并改全局默认
+      appdata.setComicReadingMethod(logic.data.sourceKey, logic.data.id, null);
+      appdata.settings[9] = value.toString();
+      appdata.writeData();
+    }
     logic.tools = false;
     hideReaderSystemBars();
     logic.showSettings = false;
@@ -493,6 +505,18 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               ),
             ],
           ),
+        ),
+        SwitchListTile(
+          value: onlyThisComic,
+          title: Text("只对这本漫画生效".tl),
+          subtitle: Text(onlyThisComic
+              ? "改完只影响当前这本，其他漫画不变".tl
+              : "关闭时修改的是所有漫画的默认模式".tl),
+          onChanged: (b) {
+            setState(() {
+              onlyThisComic = b;
+            });
+          },
         ),
         ...List.generate(
             6,

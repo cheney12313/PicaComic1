@@ -159,13 +159,67 @@ class SetDownloadFolderDialog extends StatefulWidget {
 }
 
 class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
-  final controller = TextEditingController();
+  // The path in use, so submitting unchanged reopens it rather than clearing
+  // it to the app folder.
+  final controller = TextEditingController(text: appdata.settings[22]);
   String current = appdata.settings[22];
-  bool transform = true;
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
+  // Off when the chosen folder could not be found: going back to it should
+  // open it as it is, not fill it with the app folder used meanwhile.
+  bool transform = DownloadManager().unavailablePath == null;
+
+  /// A move in progress; a second tap would copy again.
+  bool _busy = false;
+
+  Future<void> _apply(String newPath) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      var oldPath = appdata.settings[22];
+      appdata.settings[22] = newPath;
+      // As chosen when submitted; the box cannot change meanwhile either.
+      var move = transform;
+      if (move) {
+        showToast(message: "正在复制文件".tl);
+        await Future.delayed(const Duration(milliseconds: 200));
+      }
+      String res;
+      try {
+        res = await downloadManager.updatePath(newPath, transform: move);
+      } catch (e) {
+        res = e.toString();
+      }
+      if (res == "ok") {
+        hideAllMessages();
+        // Only this dialog, and only if it is still there.
+        if (mounted) Navigator.of(context).pop();
+        showToast(message: "更新成功".tl);
+        appdata.updateSettings();
+        StateController.findOrNull<DownloadPageLogic>()?.refresh();
+      } else {
+        appdata.settings[22] = oldPath;
+        showToast(message: res);
+        // The old folder may have gone too, leaving the app folder in use.
+        StateController.findOrNull<DownloadPageLogic>()?.refresh();
+        if (mounted && DownloadManager().unavailablePath != null) {
+          setState(() => transform = false);
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    return SimpleDialog(
+    // Not closed halfway through a move.
+    return PopScope(canPop: !_busy, child: SimpleDialog(
       title: Text("设置下载目录".tl),
       children: [
         if (App.isDesktop || widget.haveManageFilesPermission)
@@ -178,6 +232,7 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
                   padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
                   child: TextField(
                     controller: controller,
+                    enabled: !_busy,
                     decoration: InputDecoration(
                         border: const OutlineInputBorder(),
                         labelText: "路径".tl,
@@ -188,7 +243,7 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                   child: CheckboxListTile(
                     value: transform,
-                    onChanged: (b) => setState(() {
+                    onChanged: _busy ? null : (b) => setState(() {
                       transform = b!;
                     }),
                     title: Text("转移数据".tl),
@@ -216,30 +271,15 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
                 ),
                 Center(
                   child: FilledButton(
-                    onPressed: () async {
-                      if (controller.text == appdata.settings[22]) return;
+                    onPressed: _busy ? null : () async {
+                      // The same path again reopens it once it is back.
+                      if (controller.text == appdata.settings[22] &&
+                          DownloadManager().unavailablePath == null) {
+                        return;
+                      }
                       var directory = Directory(controller.text);
                       if (directory.existsSync() || controller.text == "") {
-                        var oldPath = appdata.settings[22];
-                        appdata.settings[22] = controller.text;
-                        if (transform) {
-                          showToast(message: "正在复制文件".tl);
-                          await Future.delayed(
-                              const Duration(milliseconds: 200));
-                        }
-                        var res = await downloadManager
-                            .updatePath(controller.text, transform: transform);
-                        if (res == "ok") {
-                          hideAllMessages();
-                          if (context.mounted) {
-                            context.pop();
-                          }
-                          showToast(message: "更新成功".tl);
-                          appdata.updateSettings();
-                        } else {
-                          appdata.settings[22] = oldPath;
-                          showToast(message: res);
-                        }
+                        await _apply(controller.text);
                       } else {
                         showToast(message: "目录不存在".tl);
                       }
@@ -267,7 +307,7 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
                     title: Text("App数据目录".tl),
                     value: "",
                     groupValue: current,
-                    onChanged: (value) => setState(() {
+                    onChanged: _busy ? null : (value) => setState(() {
                           current = value!;
                         })),
                 for (int i = 0; i < widget.paths!.length; i++)
@@ -275,7 +315,7 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
                       title: Text(widget.paths![i]),
                       value: widget.paths![i],
                       groupValue: current,
-                      onChanged: (value) => setState(() {
+                      onChanged: _busy ? null : (value) => setState(() {
                             current = value!;
                           })),
                 Padding(
@@ -283,18 +323,20 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
                   child: ListTile(
                     title: Text("允许储存权限".tl),
                     subtitle: Text("需要储存权限以选取任意目录".tl),
-                    onTap: () {
-                      const MethodChannel("pica_comic/settings")
-                          .invokeMethod("files");
-                      App.globalBack();
-                    },
+                    onTap: _busy
+                        ? null
+                        : () {
+                            const MethodChannel("pica_comic/settings")
+                                .invokeMethod("files");
+                            App.globalBack();
+                          },
                   ),
                 ),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                   child: CheckboxListTile(
                     value: transform,
-                    onChanged: (b) => setState(() {
+                    onChanged: _busy ? null : (b) => setState(() {
                       transform = b!;
                     }),
                     title: Text("转移数据".tl),
@@ -325,25 +367,10 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
                   child: Center(
                     child: FilledButton(
                       child: Text("确认".tl),
-                      onPressed: () async {
-                        if (appdata.settings[22] != current) {
-                          var oldPath = appdata.settings[22];
-                          appdata.settings[22] = current;
-                          if (transform) {
-                            showToast(message: "正在复制文件".tl);
-                            await Future.delayed(
-                                const Duration(milliseconds: 200));
-                          }
-                          var res = await downloadManager.updatePath(current,
-                              transform: transform);
-                          if (res == "ok") {
-                            App.globalBack();
-                            showToast(message: "更新成功".tl);
-                            appdata.updateSettings();
-                          } else {
-                            appdata.settings[22] = oldPath;
-                            showToast(message: res);
-                          }
+                      onPressed: _busy ? null : () async {
+                        if (appdata.settings[22] != current ||
+                            DownloadManager().unavailablePath != null) {
+                          await _apply(current);
                         } else {
                           App.globalBack();
                         }
@@ -355,7 +382,7 @@ class _SetDownloadFolderDialogState extends State<SetDownloadFolderDialog> {
             ),
           )
       ],
-    );
+    ));
   }
 }
 
@@ -546,7 +573,62 @@ void clearUserData(BuildContext context) {
           ));
 }
 
+/// 导入/导出前的公共选项与提示。
+///
+/// 两件事都是「长任务被系统打断/拖慢」引起的:
+/// 1. 屏幕熄灭后设备会挂起, 解压和压缩会被冻在半路 —— 所以要常亮+唤醒锁;
+/// 2. 系统在均衡/省电模式下会压低大核频率(实测只有满载的六成), 压缩是纯 CPU,
+///    直接线性掉速。系统没有公开 API 能开性能模式, 所以这里只做文字提示, 不去跳转。
+Widget _ioPrepBlock(BuildContext context, bool keepAwake,
+    void Function(bool) onKeepAwakeChanged) {
+  return Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      CheckboxListTile(
+        value: keepAwake,
+        dense: true,
+        contentPadding: EdgeInsets.zero,
+        controlAffinity: ListTileControlAffinity.leading,
+        visualDensity: VisualDensity.compact,
+        title: Text("保持屏幕常亮".tl, style: const TextStyle(fontSize: 14)),
+        subtitle: Text("避免中途休眠导致进度卡住".tl,
+            style: TextStyle(
+                fontSize: 12, color: Theme.of(context).colorScheme.outline)),
+        onChanged: (v) => onKeepAwakeChanged(v ?? true),
+      ),
+      // AlertDialog 的内容宽度是 IntrinsicWidth 算出来的, Row 里放长文本会被算成
+      // 「单行全宽」而不换行, 所以这里给一个明确的上限让它正常折行。
+      ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 290),
+        child: Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.bolt,
+                  size: 16, color: Theme.of(context).colorScheme.outline),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  "建议开启系统性能模式, 可明显缩短耗时".tl,
+                  style: TextStyle(
+                      fontSize: 12,
+                      height: 1.35,
+                      color: Theme.of(context).colorScheme.outline),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ],
+  );
+}
+
 void exportDataSetting(BuildContext context) {
+  var keepAwake = appdata.ioKeepAwake;
+
   void export(bool includeDownloads) async {
     var dialog = showLoadingDialog(context, allowCancel: false);
     var res = await runExportData(includeDownloads);
@@ -563,65 +645,95 @@ void exportDataSetting(BuildContext context) {
 
   showDialog(
       context: context,
-      builder: (context) => AlertDialog(
-            title: Text("导出用户数据".tl),
-            content: Text("将导出设置, 账号, 历史记录, 下载内容, 本地收藏等数据".tl),
-            actions: [
-              TextButton(
-                  onPressed: () => App.globalBack(), child: Text("取消".tl)),
-              TextButton(
-                  onPressed: () {
-                    App.globalBack();
-                    export(false);
-                  },
-                  child: Text("导出不含下载的数据".tl)),
-              TextButton(
-                  onPressed: () {
-                    App.globalBack();
-                    export(true);
-                  },
-                  child: Text("导出所有数据".tl))
-            ],
+      builder: (dialogContext) => StatefulBuilder(
+            builder: (context, setState) => AlertDialog(
+                  title: Text("导出用户数据".tl),
+                  content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text("将导出设置, 账号, 历史记录, 下载内容, 本地收藏等数据".tl),
+                      const SizedBox(height: 4),
+                      _ioPrepBlock(context, keepAwake, (v) {
+                        setState(() => keepAwake = v);
+                        appdata.ioKeepAwake = v;
+                      }),
+                    ],
+                  ),
+                  actions: [
+                    TextButton(
+                        onPressed: () => App.globalBack(),
+                        child: Text("取消".tl)),
+                    TextButton(
+                        onPressed: () {
+                          App.globalBack();
+                          export(false);
+                        },
+                        child: Text("导出不含下载的数据".tl)),
+                    TextButton(
+                        onPressed: () {
+                          App.globalBack();
+                          export(true);
+                        },
+                        child: Text("导出所有数据".tl))
+                  ],
+                ),
           ));
 }
 
 void importDataSetting(BuildContext context) {
+  var keepAwake = appdata.ioKeepAwake;
   showDialog(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-            title: Text("导入用户数据".tl),
-            content: Text("${"将导入设置, 账号, 历史记录, 下载内容, 本地收藏等数据, 现在的所有数据将会被覆盖".tl}"
-                "\n${"如果导入的数据中包含下载数据, 则当前的下载数据也将被覆盖".tl}"),
-            actions: [
-              TextButton(
-                  onPressed: () => App.globalBack(), child: Text("取消".tl)),
-              TextButton(
-                  onPressed: () async {
-                    App.globalBack();
-                    final dialog = showLoadingDialog(context,
-                        allowCancel: false, message: "正在导入数据".tl);
-                    var ok = false;
-                    try {
-                      ok = await importData(null, (progress) {
-                        // 进度跨 isolate 回传，这里只负责刷 UI
-                        final fraction = progress.fraction;
-                        dialog.setProgress(fraction);
-                        dialog.setMessage(fraction == null
-                            ? progress.stage.label.tl
-                            : "${progress.stage.label.tl} "
-                                "${(fraction * 100).round()}%");
-                      });
-                    } catch (e) {
-                      // importData 内部已兜底，这里再拦一层：
-                      // 无论如何都要把不可取消的加载弹窗关掉，否则 App 会一直卡住
-                      debugPrint("importData failed: $e");
-                    } finally {
-                      dialog.close();
-                    }
-                    showToast(message: ok ? "成功导入".tl : "导入失败".tl);
-                  },
-                  child: Text("继续".tl))
-            ],
+      builder: (dialogContext) => StatefulBuilder(
+            builder: (context, setState) => AlertDialog(
+                  title: Text("导入用户数据".tl),
+                  content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                          "${"将导入设置, 账号, 历史记录, 下载内容, 本地收藏等数据, 现在的所有数据将会被覆盖".tl}"
+                          "\n${"如果导入的数据中包含下载数据, 则当前的下载数据也将被覆盖".tl}"),
+                      const SizedBox(height: 4),
+                      _ioPrepBlock(context, keepAwake, (v) {
+                        setState(() => keepAwake = v);
+                        appdata.ioKeepAwake = v;
+                      }),
+                    ],
+                  ),
+                  actions: [
+                    TextButton(
+                        onPressed: () => App.globalBack(),
+                        child: Text("取消".tl)),
+                    TextButton(
+                        onPressed: () async {
+                          App.globalBack();
+                          final dialog = showLoadingDialog(context,
+                              allowCancel: false, message: "正在导入数据".tl);
+                          var ok = false;
+                          try {
+                            ok = await importData(null, (progress) {
+                              // 进度跨 isolate 回传，这里只负责刷 UI
+                              final fraction = progress.fraction;
+                              dialog.setProgress(fraction);
+                              dialog.setMessage(fraction == null
+                                  ? progress.stage.label.tl
+                                  : "${progress.stage.label.tl} "
+                                      "${(fraction * 100).round()}%");
+                            });
+                          } catch (e) {
+                            // importData 内部已兜底，这里再拦一层：
+                            // 无论如何都要把不可取消的加载弹窗关掉，否则 App 会一直卡住
+                            debugPrint("importData failed: $e");
+                          } finally {
+                            dialog.close();
+                          }
+                          showToast(message: ok ? "成功导入".tl : "导入失败".tl);
+                        },
+                        child: Text("继续".tl))
+                  ],
+                ),
           ));
 }
 

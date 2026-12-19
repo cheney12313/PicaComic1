@@ -24,11 +24,14 @@ import 'package:pica_comic/foundation/local_favorites.dart';
 import 'package:pica_comic/foundation/page_translation/batch_translation.dart';
 import 'package:pica_comic/foundation/page_translation/page_translation_service.dart';
 import 'package:pica_comic/foundation/page_translation/translation_settings.dart';
+import 'package:pica_comic/foundation/page_translation/translation_tasks.dart';
 import 'package:pica_comic/pages/settings/translation_settings_page.dart';
+import 'package:pica_comic/pages/settings/translation_tasks_page.dart';
 import 'package:pica_comic/network/download.dart';
 import 'package:pica_comic/network/eh_network/eh_models.dart';
 import 'package:pica_comic/network/eh_network/get_gallery_id.dart';
 import 'package:pica_comic/base.dart';
+import 'package:pica_comic/network/htmanga_network/ht_download_model.dart';
 import 'package:pica_comic/network/htmanga_network/htmanga_main_network.dart';
 import 'package:pica_comic/network/jm_network/jm_models.dart';
 import 'package:pica_comic/network/nhentai_network/nhentai_main_network.dart';
@@ -227,9 +230,11 @@ class ComicReadingPage extends StatelessWidget {
   }
 
   ComicReadingPage.htmanga(String target, String title,
-      {super.key, this.initialPage = 1})
-      : initialEp = 1,
-        readingData = HtReadingData(title, target) {
+      {super.key,
+      this.initialPage = 1,
+      this.initialEp = 1,
+      Map<String, String>? eps})
+      : readingData = HtReadingData(title, target, eps: eps) {
     StateController.put(ComicReadingPageLogic(
         initialEp,
         readingData,
@@ -306,7 +311,7 @@ class ComicReadingPage extends StatelessWidget {
       BaseImageProvider.clearCache();
       BaseImageProvider.setCacheSizeLimit(100 * 1024 * 1024);
       logic.openEpsView = openEpsDrawer;
-      logic.restartTranslation = () => translateChapter(logic);
+      logic.restartTranslation = () => translateChapter(logic, restart: true);
       if (useDarkBackground) {
         Future.microtask(() =>
             StateController.findOrNull<WindowFrameController>()
@@ -318,8 +323,9 @@ class ComicReadingPage extends StatelessWidget {
       //清除缓存并减小最大缓存
       BaseImageProvider.clearCache();
       BaseImageProvider.setCacheSizeLimit(50 * 1024 * 1024);
+      logic.closed = true;
       logic.clearPhotoViewControllers();
-      logic.translationBatch?.cancel();
+      PageTranslationService.instance.clearStatuses();
       // 退出阅读器：恢复正常系统栏并重新下发 App 的主题样式
       // （切 UI mode 会重置状态栏图标外观，否则主界面会留下白色图标）
       restoreSystemBars();
@@ -408,7 +414,7 @@ class ComicReadingPage extends StatelessWidget {
                 logic.listenVolume = null;
               }
 
-              if (appdata.settings[9] == "4") {
+              if (appdata.readingMethod == "4") {
                 logic.scrollManager ??= ScrollManager(logic);
               }
 
@@ -665,24 +671,19 @@ class ComicReadingPage extends StatelessWidget {
   }
 
   /// 整本开启/关闭翻译. 开启后从当前页开始在后台依次翻译本章每一页,
-  /// 之后翻到的章节也会继续翻译.
+  /// 退出阅读器也会继续在后台翻译.
   void toggleTranslation(ComicReadingPageLogic logic) {
     if (logic.translateAll) {
       logic.translateAll = false;
-      logic.translationBatch?.cancel();
-      logic.translationBatch = null;
+      TranslationTasks.instance.cancelComic(readingData.translationComicKey);
+      PageTranslationService.instance
+          .stopRedo("${readingData.translationComicKey}@");
+      logic.translationTask = null;
       logic.update();
       showToast(message: "已关闭翻译".tl);
       return;
     }
-    var problem = PageTranslationService.instance.problem;
-    if (problem != null) {
-      showToast(message: translationProblemMessage(problem));
-      if (problem != TranslationProblem.unsupported) {
-        App.globalTo(() => const TranslationSettingsPage());
-      }
-      return;
-    }
+    if (!_checkTranslationReady()) return;
     logic.translateAll = true;
     translateChapter(logic);
     logic.update();
@@ -692,37 +693,88 @@ class ComicReadingPage extends StatelessWidget {
     }
   }
 
-  /// 在后台把本章每一页依次翻译完, 替换掉另一章的进度.
-  void translateChapter(ComicReadingPageLogic logic) {
-    logic.translationBatch?.cancel();
-    logic.translationBatch = null;
-    if (!logic.translateAll || logic.urls.isEmpty) return;
-    var ep = logic.order;
-    var urls = List.of(logic.urls);
+  bool _checkTranslationReady() {
+    var problem = PageTranslationService.instance.problem;
+    if (problem == null) return true;
+    showToast(message: translationProblemMessage(problem));
+    if (problem != TranslationProblem.unsupported) {
+      App.globalTo(() => const TranslationSettingsPage());
+    }
+    return false;
+  }
+
+  void _reloadPages(ComicReadingPageLogic logic) {
+    BaseImageProvider.clearCache();
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
+    logic.update();
+  }
+
+  void _retranslateChapter(ComicReadingPageLogic logic) {
+    if (!_checkTranslationReady()) return;
     var service = PageTranslationService.instance;
-    var batch = BatchTranslation(
-      pages: BatchTranslation.orderFrom(urls.length, logic.index - 1),
-      translatePage: (page) => service.translateInBackground(
-          readingData.loadImage(ep, page, urls[page]),
-          readingData.translationKey(ep, page)),
-    );
-    logic.translationBatch = batch;
-    batch.run().then((_) {
-      if (batch.isCancelled || logic.translationBatch != batch) return;
-      if (batch.stopReason != null) {
-        showToast(
-            message: "${"翻译连续失败, 已停止".tl}: ${batch.stopReason}");
-      } else if (batch.failed > 0) {
-        showToast(
-            message:
-                "${"本章翻译完成".tl}, ${"失败".tl}: ${batch.failed} ${"页".tl}");
-      } else {
-        showToast(message: "本章翻译完成".tl);
-      }
+    var ep = logic.order;
+    var count = logic.urls.length;
+    var content = "会重新识别并翻译本章的 @n 页, 再次请求翻译服务, 可能产生费用。翻译成功的页才会替换旧译文。"
+        .tlParams({"n": "$count"});
+    if (service.models.canUpgrade) {
+      content += "\n\n${"还没有更新气泡检测模型, 建议先到翻译设置里更新, 找字会更准。".tl}";
+    }
+    showConfirmDialog(App.globalContext!, "重新翻译整章".tl, content, () async {
+      await service.redo([
+        for (var i = 0; i < count; i++) readingData.translationKey(ep, i),
+      ]);
+      if (logic.closed || logic.order != ep) return;
+      logic.translateAll = true;
+      translateChapter(logic, restart: true);
+      _reloadPages(logic);
+      showToast(message: "${"正在翻译本章".tl}: $count ${"页".tl}");
     });
   }
 
-  /// 长按翻译按钮: 针对当前页的操作.
+  /// 在后台把本章每一页依次翻译完；退出阅读器后任务继续运行.
+  void translateChapter(ComicReadingPageLogic logic, {bool restart = false}) {
+    if (!logic.translateAll || logic.urls.isEmpty) return;
+    var ep = logic.order;
+    var urls = List.of(logic.urls);
+    var chapter = readingData.hasEp
+        ? readingData.eps?.values.elementAtOrNull(ep - 1) ?? ''
+        : '';
+    var service = PageTranslationService.instance;
+    var task = TranslationTasks.instance.start(
+      comicKey: readingData.translationComicKey,
+      title: readingData.title,
+      ep: ep,
+      chapter: chapter,
+      pages: BatchTranslation.orderFrom(urls.length, logic.index - 1),
+      restart: restart,
+      translatePage: (page) => service.translateInBackground(
+          readingData.loadImage(ep, page, urls[page]),
+          readingData.translationKey(ep, page)),
+      onFinished: (finished) {
+        if (!finished.inReader) return;
+        var batch = finished.batch;
+        if (batch.isCancelled) return;
+        var stop = batch.stopReason;
+        if (stop != null &&
+            stop.startsWith(PageTranslationService.keyRejected)) {
+          showToast(message: "Key 无效, 已停止翻译, 请检查翻译设置".tl);
+        } else if (stop != null) {
+          showToast(message: "${"翻译连续失败, 已停止".tl}: $stop");
+        } else if (batch.failed > 0) {
+          showToast(
+              message:
+                  "${"本章翻译完成".tl}, ${"失败".tl}: ${batch.failed} ${"页".tl}");
+        } else {
+          showToast(message: "本章翻译完成".tl);
+        }
+      },
+    );
+    task.inReader = true;
+    logic.translationTask = task;
+  }
+
+  /// 长按翻译按钮: 针对当前页/本章的操作.
   void showTranslationMenu(ComicReadingPageLogic logic) {
     var service = PageTranslationService.instance;
     var index = logic.index - 1;
@@ -748,27 +800,38 @@ class ComicReadingPage extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
               child: Text("这一页没有需要翻译的文字".tl),
             ),
-          if (logic.translationBatch case var batch?)
+          if (logic.translationTask case var task?)
             Padding(
               padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
               child: Text(
-                "${"本章已翻译".tl}: ${batch.finished} / ${batch.total}"
-                "${batch.failed > 0 ? ", ${"失败".tl}: ${batch.failed}" : ""}",
+                "${"本章已翻译".tl}: ${task.batch.finished} / ${task.batch.total}"
+                "${task.batch.failed > 0 ? ", ${"失败".tl}: ${task.batch.failed}" : ""}",
               ),
             ),
           if (logic.translateAll && pageKey != null)
             SimpleDialogOption(
               onPressed: () async {
                 Navigator.of(context).pop();
-                await service.forget(pageKey);
-                // 丢掉内存里的副本, 让这一页重新加载
-                BaseImageProvider.clearCache();
-                PaintingBinding.instance.imageCache.clear();
-                PaintingBinding.instance.imageCache.clearLiveImages();
-                logic.update();
+                await service.redo([pageKey]);
+                _reloadPages(logic);
               },
               child: Text("重新翻译这一页".tl),
             ),
+          if (logic.urls.isNotEmpty)
+            SimpleDialogOption(
+              onPressed: () {
+                Navigator.of(context).pop();
+                _retranslateChapter(logic);
+              },
+              child: Text("重新翻译整章".tl),
+            ),
+          SimpleDialogOption(
+            onPressed: () {
+              Navigator.of(context).pop();
+              App.globalTo(() => const TranslationTasksPage());
+            },
+            child: Text("翻译任务".tl),
+          ),
           SimpleDialogOption(
             onPressed: () {
               Navigator.of(context).pop();

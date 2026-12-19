@@ -197,6 +197,8 @@ class HistoryManager {
       return;
     }
     Database? db;
+    // TEMP(perf): 分段计时，定位合并阶段的真实耗时分布。测完删。
+    final sw = Stopwatch()..start();
     try {
       db = sqlite3.open(file.path);
       final tables = db
@@ -212,33 +214,92 @@ class HistoryManager {
       select * from history
       order by time DESC;
     """);
+      final tRead = sw.elapsedMilliseconds;
       var newHistory = <History>[];
+      var invalid = 0;
       for (var element in newHistory0) {
         try {
           newHistory.add(History.fromRow(element));
         } catch (e) {
           // 旧版本备份里的行可能缺少 readEpisode / max_page 等字段
-          LogManager.addLog(LogLevel.warning,
-              "HistoryManager.tryUpdateDb", "skip invalid history row: $e");
+          invalid++;
+          if (invalid <= 5) {
+            LogManager.addLog(LogLevel.warning,
+                "HistoryManager.tryUpdateDb", "skip invalid history row: $e");
+          }
         }
       }
+      final tBuild = sw.elapsedMilliseconds;
+      // 判重改成读一次内存集合：原来是每条一次 findSync，缓存命中之后还要
+      // select * from history 把整行拉出来（只是为了判断"存在"）。
+      // 插入用预编译语句 + 一个事务，并且不再走 addHistory —— addHistory 每条
+      // 都会 updateCache()（全表重扫，O(N²)）和 saveData()（settings 原子写 +
+      // SharedPreferences + Webdav），几千条时能吃掉好几分钟。
+      if (_cachedHistory == null) {
+        updateCache();
+      }
+      final existing = Set<String>.of(_cachedHistory!.keys);
       var skips = 0;
-      for (var history in newHistory) {
-        try {
-          if (findSync(history.target) == null) {
-            addHistory(history);
-            LogManager.addLog(LogLevel.info, "HistoryManager",
-                "merge history ${history.target}");
-          } else {
+      var added = 0;
+      PreparedStatement? insert;
+      var inTransaction = false;
+      try {
+        insert = _db.prepare("""
+          insert or ignore into history
+            (target, title, subtitle, cover, time, type, ep, page, readEpisode, max_page)
+          values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """);
+        _db.execute("begin;");
+        inTransaction = true;
+        for (var history in newHistory) {
+          if (existing.contains(history.target)) {
             skips++;
+            continue;
           }
-        } catch (e) {
-          LogManager.addLog(LogLevel.warning, "HistoryManager.tryUpdateDb",
-              "skip history ${history.target}: $e");
+          insert.execute([
+            history.target,
+            history.title,
+            history.subtitle,
+            history.cover,
+            history.time.millisecondsSinceEpoch,
+            history.type.value,
+            history.ep,
+            history.page,
+            history.readEpisode.join(','),
+            history.maxPage,
+          ]);
+          existing.add(history.target);
+          added++;
         }
+        _db.execute("commit;");
+        inTransaction = false;
+      } catch (e) {
+        if (inTransaction) {
+          try {
+            _db.execute("rollback;");
+          } catch (_) {
+            // ignore
+          }
+        }
+        // 批量失败不做逐条降级重试：宁可这一次历史没并进来，也不要再掉回
+        // 那条 O(N²) 的慢路径（一次回滚比卡几分钟好）。
+        LogManager.addLog(
+            LogLevel.error, "HistoryManager.tryUpdateDb", "bulk merge failed: $e");
+      } finally {
+        insert?.dispose();
+      }
+      final tMerge = sw.elapsedMilliseconds;
+      if (added > 0) {
+        updateCache();
       }
       LogManager.addLog(LogLevel.info, "HistoryManager",
-          "merge history, skipped $skips, added ${newHistory.length - skips}");
+          "merge history, skipped $skips, added $added (invalid $invalid)");
+      LogManager.addLog(
+          LogLevel.info,
+          "Perf/Merge",
+          "历史合计 ${sw.elapsedMilliseconds}ms | 读表 ${tRead}ms "
+              "构造 ${tBuild - tRead}ms 判重+插入 ${tMerge - tBuild}ms "
+              "| ${newHistory.length} 条, 跳过 $skips, 新增 $added, 非法 $invalid");
 
       //import favorite images
       // 旧版本备份里可能根本没有这张表
@@ -289,6 +350,8 @@ class HistoryManager {
       } catch (e) {
         // ignore
       }
+      LogManager.addLog(LogLevel.info, "Perf/Merge",
+          "历史收尾 ${sw.elapsedMilliseconds}ms (dispose+删临时库)");
     }
   }
 

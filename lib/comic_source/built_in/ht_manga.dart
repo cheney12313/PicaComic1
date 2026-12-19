@@ -1,3 +1,4 @@
+import 'package:flutter/material.dart' show IconButton, Icons, ListTile;
 import 'package:flutter/widgets.dart';
 import 'package:pica_comic/components/components.dart';
 import 'package:pica_comic/foundation/app.dart';
@@ -10,7 +11,9 @@ import 'package:pica_comic/network/htmanga_network/models.dart';
 import 'package:pica_comic/network/res.dart';
 import 'package:pica_comic/pages/comic_page.dart';
 import 'package:pica_comic/pages/htmanga/ht_comic_page.dart';
+import 'package:pica_comic/pages/htmanga/ht_login_page.dart';
 import 'package:pica_comic/pages/reader/comic_reading_page.dart';
+import 'package:pica_comic/tools/translations.dart';
 import '../comic_source.dart';
 
 final htManga = ComicSource.named(
@@ -136,19 +139,40 @@ final htManga = ComicSource.named(
   ),
   account: AccountConfig.named(
     registerWebsite: "https://www.wnacg.com/albums.html",
-    login: (account, pwd) async {
+    // 站点(2026-10 起)登录必须过滑块拼图，账号密码接口拿不到 slider_pass
+    // 就一律返回「請先完成滑塊驗證」，所以改用内置浏览器登录后同步 cookie。
+    onLogin: (context) async {
+      var name = await htMangaLoginByWebview();
+      // null 表示用户关掉了网页、没有完成登录
+      if (name == null) return;
       var htManga = ComicSource.find('htmanga')!;
-      var res = await HtmangaNetwork().login(account, pwd);
-      if (!res.error) {
-        htManga.data['name'] = account;
+      htManga.data['account'] = 'webview';
+      if (name.isNotEmpty) {
+        htManga.data['name'] = name;
       }
-      var a = <String>[account, pwd];
-      htManga.data['account'] = a;
-      return res;
+      await htManga.saveData();
+      showToast(message: "登录成功".tl);
     },
+    infoItems: [
+      AccountInfoItem(
+        title: "用户名",
+        // 网页登录拿不到表单里的账号，所以用户名从「我的空間」页面抓，
+        // 历史登录态（没有存 name）进来时也会自动补一次
+        builder: (context) => const _HtUserNameTile(),
+      ),
+      AccountInfoItem(
+        title: "登录方式",
+        data: () => "内置浏览器登录（Cookie）".tl,
+      ),
+    ],
+    // 保存的不是账号密码，无法自动重登
+    allowReLogin: false,
     logout: () {
-      ComicSource.find('htmanga')!.data['name'] = null;
+      var htManga = ComicSource.find('htmanga')!;
+      htManga.data['name'] = null;
+      htManga.data['account'] = null;
       HtmangaNetwork().logout();
+      htManga.saveData();
     },
   ),
   comicTileBuilderOverride: (context, comic, options) {
@@ -240,12 +264,16 @@ class _HtComicTile extends ComicTile {
         dialog.close();
         if (res.error) {
           showToast(message: res.errorMessage ?? "Error");
+        } else if (res.data.isCollection && !res.data.hasChapters) {
+          showToast(message: "暂无章节".tl);
         } else {
           var history = await History.findOrCreate(res.data);
           App.globalTo(
             () => ComicReadingPage.htmanga(
               res.data.id,
               comic.name,
+              eps: res.data.chapters,
+              initialEp: res.data.hasChapters ? history.ep : 1,
               initialPage: history.page,
             ),
           );
@@ -263,4 +291,69 @@ class _HtComicTile extends ComicTile {
 
   @override
   final List<ComicTileMenuOption>? addonMenuOptions;
+}
+
+/// 账号管理里的「用户名」行。
+///
+/// 网页登录没有账号密码表单，用户名只能从站点「我的空間」页面抓取；
+/// 早期版本登录留下的数据里没有 name，所以这里发现为空时会自动补一次。
+class _HtUserNameTile extends StatefulWidget {
+  const _HtUserNameTile();
+
+  @override
+  State<_HtUserNameTile> createState() => _HtUserNameTileState();
+}
+
+class _HtUserNameTileState extends State<_HtUserNameTile> {
+  /// 早期版本可能误把菜单文字当成用户名存了下来，这些值要重新抓
+  static const _invalidNames = {"關注更新", "我的空間", "提醒", "登錄"};
+
+  String? _name;
+  bool _loading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    var saved = ComicSource.find('htmanga')?.data['name'];
+    if (saved is String && saved.isNotEmpty && !_invalidNames.contains(saved)) {
+      _name = saved;
+    } else {
+      // initState 里不能直接 setState，推到下一帧
+      Future.microtask(_fetch);
+    }
+  }
+
+  Future<void> _fetch() async {
+    if (_loading) return;
+    setState(() {
+      _loading = true;
+    });
+    var res = await HtmangaNetwork().getUserName();
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      if (!res.error) {
+        _name = res.data;
+      }
+    });
+    if (res.error) {
+      showToast(message: res.errorMessage ?? "获取失败");
+      return;
+    }
+    var htManga = ComicSource.find('htmanga')!;
+    htManga.data['name'] = res.data;
+    await htManga.saveData();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListTile(
+      title: Text("用户名".tl),
+      subtitle: Text(_loading ? "获取中…".tl : (_name ?? "未获取".tl)),
+      trailing: IconButton(
+        icon: const Icon(Icons.refresh),
+        onPressed: _fetch,
+      ),
+    );
+  }
 }

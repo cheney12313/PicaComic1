@@ -75,6 +75,23 @@ class _ComicSourceSettingsState extends State<ComicSourceSettings> {
           trailing: const Icon(Icons.arrow_right),
           onTap: () => setExplorePages(context),
         ),
+        Builder(builder: (context) {
+          // 各源账号的登录状态只能在这里统一管理，给一个显式入口，
+          // 免得用户在各源设置里找不到「退出登录」
+          var logged = ComicSource.sources
+              .where((e) => e.account != null && e.isLogin)
+              .map((e) => e.name.tl)
+              .toList();
+          return ListTile(
+            leading: const Icon(Icons.manage_accounts_outlined),
+            title: Text("账号管理".tl),
+            subtitle: Text(logged.isEmpty
+                ? "登录 / 退出登录各漫画源的账号".tl
+                : "已登录: @a".tlParams({"a": logged.join('、')})),
+            trailing: const Icon(Icons.arrow_right),
+            onTap: () => showPopUpWidget(context, const AccountsPage()),
+          );
+        }),
         const _BuiltInSources(),
         if(appdata.appSettings.isComicSourceEnabled("picacg"))
           const PicacgSettings(false).withDivider(),

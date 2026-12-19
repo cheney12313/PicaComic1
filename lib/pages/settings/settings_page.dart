@@ -24,9 +24,12 @@ import 'package:pica_comic/foundation/ui_mode.dart';
 import 'package:pica_comic/main.dart';
 import 'package:pica_comic/network/app_dio.dart';
 import 'package:pica_comic/components/components.dart';
+import 'package:pica_comic/pages/accounts_page.dart';
+import 'package:pica_comic/pages/download_page.dart';
 import 'package:pica_comic/pages/logs_page.dart';
 import 'package:pica_comic/tools/extensions.dart';
 import 'package:pica_comic/tools/io_tools.dart';
+import 'package:pica_comic/tools/keep_screen_on.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 import '../../comic_source/comic_source.dart';
 import '../../foundation/app.dart';
@@ -604,6 +607,7 @@ class _SettingsPageState extends State<SettingsPage> implements PopEntry{
           trailing: const Icon(Icons.arrow_right),
           onTap: () => importDataSetting(context),
         ),
+        const ParallelIoSetting(),
         ListTile(
           leading: const Icon(Icons.sync),
           title: Text("数据同步".tl),

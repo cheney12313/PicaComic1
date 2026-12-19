@@ -19,8 +19,13 @@ import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/network/cookie_jar.dart';
 import 'package:pica_comic/network/download.dart';
 import 'package:pica_comic/network/download_model.dart';
+import 'package:pica_comic/network/webdav.dart';
+import 'package:pica_comic/tools/file_move_pool.dart';
 import 'package:pica_comic/tools/io_extensions.dart';
+import 'package:pica_comic/tools/keep_screen_on.dart';
+import 'package:pica_comic/tools/translations.dart';
 import 'package:pica_comic/tools/zip_stream.dart';
+import 'package:pica_comic/tools/zip_writer.dart';
 import 'package:zip_flutter/zip_flutter.dart';
 
 import '../foundation/app.dart';
@@ -231,20 +236,22 @@ Future<void> eraseCache() async {
   return CacheManager().clear();
 }
 
-Future<void> copyDirectory(Directory source, Directory destination) async {
+/// Copies the contents of [source] into [destination]; names in [skip] are
+/// left out at the top level.
+Future<void> copyDirectory(Directory source, Directory destination,
+    {Set<String> skip = const {}}) async {
   try {
     List<FileSystemEntity> contents = source.listSync();
     for (FileSystemEntity content in contents) {
-      String newPath = destination.path +
-          Platform.pathSeparator +
-          content.path.split(Platform.pathSeparator).last;
+      if (skip.contains(content.name)) continue;
+      String newPath = destination.path + Platform.pathSeparator + content.name;
 
       if (content is File) {
         content.copySync(newPath);
       } else if (content is Directory) {
         Directory newDirectory = Directory(newPath);
-        newDirectory.createSync();
-        copyDirectory(content.absolute, newDirectory.absolute);
+        newDirectory.createSync(recursive: true);
+        await copyDirectory(content.absolute, newDirectory.absolute);
       }
     }
   } catch (e, s) {
@@ -289,9 +296,63 @@ Future<void> checkDownloadPath() async {
   }
 }
 
-Future<String?> _exportData(String path, String appdataString,
-    String? downloadPath, String outPath) async {
-  var encode = ZipFile.open(outPath);
+/// 导出时收集到的一个待打包条目。
+class _ExportEntry {
+  const _ExportEntry(this.name, this.path, this.size);
+
+  /// zip 内的路径, 统一用 `/` 分隔
+  final String name;
+
+  /// 源文件绝对路径
+  final String path;
+
+  /// 文件字节数, 遍历时取, 用于调度 (LPT) 和统计
+  final int size;
+}
+
+/// 打包并发度: 4 线程是实测的甜点.
+///
+/// 8 核机器上 t8 只比 t4 快 15%, 但效率掉到 54% —— 小核参与 deflate 反而
+/// 拖长了大核上的关键路径, 还多占一倍内存 (每个线程会把整个文件读进内存)。
+int _exportThreads(int fileCount) {
+  final cores = Platform.numberOfProcessors;
+  var threads = cores >= 4 ? 4 : 2;
+  if (threads > fileCount) {
+    threads = fileCount;
+  }
+  return threads < 1 ? 1 : threads;
+}
+
+/// 打包导出, 同时统计耗时构成.
+///
+/// 返回 null 表示成功(统计信息写进返回的 Map 由调用方记录), 返回 String
+/// 表示失败原因. 不能直接用对象当返回值: 这个函数跑在 `compute` 的 isolate
+/// 里, 只能传可序列化的 Map.
+///
+/// [ioMode]: 0-自动, 1-只用单线程, 2-强制并行. 自动模式下备份太小就不折腾,
+/// 开线程的固定开销比省下来的那几秒还多.
+Future<Object?> _exportData(String path, String appdataString,
+    String? downloadPath, String outPath, int ioMode) async {
+  final wall = Stopwatch()..start();
+  final sw = Stopwatch();
+  final items = <_ExportEntry>[];
+  var walkMicros = 0;
+  var packMicros = 0;
+  String? error;
+
+  void collect(String name, File file) {
+    int size;
+    try {
+      size = file.lengthSync();
+    } catch (_) {
+      size = 0;
+    }
+    items.add(_ExportEntry(name, file.path, size));
+  }
+
+  // ---- 1. 先只遍历文件系统, 不写包 ----
+  // 原来的做法是边遍历边 addFile。必须先收集再写, 才能按大小决定谁进线程池、
+  // 谁单独串行 —— 大文件在 native 侧是整段持锁的, 混进去会把并行变成串行。
   try {
     var filePath = "$path${pathSep}appdata";
     var file = File(filePath);
@@ -300,7 +361,7 @@ Future<String?> _exportData(String path, String appdataString,
     }
     file.createSync();
     file.writeAsStringSync(appdataString);
-    encode.addFile(file.uri.pathSegments.last, file.path);
+    collect(file.uri.pathSegments.last, file);
     var localFavorite = File("$path${pathSep}local_favorite.db");
     var history = File("$path${pathSep}history.db");
     if (!localFavorite.existsSync()) {
@@ -309,15 +370,18 @@ Future<String?> _exportData(String path, String appdataString,
     if (!history.existsSync()) {
       history.createSync();
     }
-    encode.addFile(
-        localFavorite.name, localFavorite.path.replaceAll("\\", "/"));
-    encode.addFile(history.name, history.path);
-    encode.addFile('cookies.db', "$path/cookies.db");
+    collect(localFavorite.name, localFavorite);
+    collect(history.name, history);
+    collect('cookies.db', File("$path/cookies.db"));
+    sw.start();
     await for (var entry in Directory("$path/comic_source").list()) {
       if (entry is File) {
-        encode.addFile('comic_source/${entry.name}', entry.path);
+        collect('comic_source/${entry.name}', entry);
       }
     }
+    walkMicros += sw.elapsedMicroseconds;
+    sw.stop();
+    sw.reset();
     if (downloadPath != null) {
       downloadPath = downloadPath.replaceAll('\\', '/');
       if (downloadPath.endsWith('/')) {
@@ -329,7 +393,12 @@ Future<String?> _exportData(String path, String appdataString,
       final base = downloadPath;
       final out = outPath.replaceAll('\\', '/');
       void walk(String path) {
-        for (var entry in Directory(path).listSync()) {
+        sw.start();
+        final entries = Directory(path).listSync();
+        walkMicros += sw.elapsedMicroseconds;
+        sw.stop();
+        sw.reset();
+        for (var entry in entries) {
           if (entry is Directory) {
             walk(entry.path);
           } else {
@@ -345,19 +414,118 @@ Future<String?> _exportData(String path, String appdataString,
             if (relative.isEmpty) {
               continue;
             }
-            encode.addFile('download/$relative', entry.path);
+            collect('download/$relative', entry as File);
           }
         }
       }
 
       walk(downloadPath);
     }
-    return null;
   } catch (e) {
-    return e.toString();
-  } finally {
-    encode.close();
+    error = e.toString();
   }
+  if (error != null) {
+    return error;
+  }
+
+  // ---- 2. 决定调度方式 ----
+  final big = <_ExportEntry>[];
+  final small = <_ExportEntry>[];
+  var smallBytes = 0;
+  for (final e in items) {
+    if (e.size == 0 || e.size > ZipWriter.bigEntryBytes) {
+      big.add(e);
+    } else {
+      small.add(e);
+      smallBytes += e.size;
+    }
+  }
+  final parallel = switch (ioMode) {
+    1 => false,
+    2 => small.length > 1,
+    _ => small.length >= 200 && smallBytes >= 100 * 1024 * 1024,
+  };
+  final threads = parallel ? _exportThreads(small.length) : 1;
+
+  // ---- 3. 写包 ----
+  var entries = 0;
+  var bytes = 0;
+  var maxEntryBytes = 0;
+  ZipWriter? writer;
+  sw.start();
+  try {
+    writer = ZipWriter.open(outPath);
+    if (parallel) {
+      // 大于 20MB 的条目在 native 侧整段持锁, 先串行写完再开线程池
+      for (final e in big) {
+        writer.addFile(e.name, e.path);
+        entries++;
+      }
+      // LPT: 按大小降序轮转分配, 各线程的总字节数尽量相等, 减少长尾
+      final order = List<int>.generate(small.length, (i) => i)
+        ..sort((a, b) => small[b].size.compareTo(small[a].size));
+      final chunks = List.generate(threads, (_) => <List<String>>[]);
+      for (var i = 0; i < order.length; i++) {
+        final e = small[order[i]];
+        chunks[i % threads].add([e.name, e.path]);
+      }
+      await Future.wait([
+        for (final chunk in chunks)
+          if (chunk.isNotEmpty) writer.addFilesAsync(chunk),
+      ]);
+      entries += small.length;
+    } else {
+      for (final e in items) {
+        writer.addFile(e.name, e.path);
+        entries++;
+      }
+    }
+  } catch (e) {
+    error = e.toString();
+  } finally {
+    try {
+      writer?.close();
+    } catch (e) {
+      error ??= e.toString();
+    }
+    packMicros = sw.elapsedMicroseconds;
+    sw.stop();
+    sw.reset();
+    wall.stop();
+  }
+  if (error != null) {
+    return error;
+  }
+
+  for (final e in items) {
+    bytes += e.size;
+    if (e.size > maxEntryBytes) {
+      maxEntryBytes = e.size;
+    }
+  }
+
+  final wallMicros = wall.elapsedMicroseconds;
+  final otherMicros = wallMicros > packMicros + walkMicros
+      ? wallMicros - packMicros - walkMicros
+      : 0;
+  String ms(int v) => (v / 1000).toStringAsFixed(0);
+  String mb(int v) => (v / 1024 / 1024).toStringAsFixed(1);
+  final schedule = parallel ? "并行${threads}线程(大文件${big.length})" : "串行";
+  return <String, Object?>{
+    "entries": entries,
+    "bytes": bytes,
+    "maxEntry": maxEntryBytes,
+    "wall": wallMicros,
+    "pack": packMicros,
+    "walk": walkMicros,
+    "threads": threads,
+    "summary": "导出 $entries 文件 ${mb(bytes)}MB(最大单文件 ${mb(maxEntryBytes)}MB)，"
+        "总 ${ms(wallMicros)}ms | "
+        "打包 ${ms(packMicros)}ms(${wallMicros == 0 ? 0 : (packMicros * 100 / wallMicros).round()}%) "
+        "遍历 ${ms(walkMicros)}ms "
+        "其它 ${ms(otherMicros)}ms "
+        "调度 $schedule",
+  };
 }
 
 Future<String> exportDataToFile(bool includeDownload, String outPath) async {
@@ -365,13 +533,17 @@ Future<String> exportDataToFile(bool includeDownload, String outPath) async {
   try {
     var appdataString = const JsonEncoder().convert(appdata.toJson());
     var downloadPath = includeDownload ? DownloadManager().path : null;
-    var res = await compute<List<String?>, String?>(
-        (message) =>
-            _exportData(message[0]!, message[1]!, message[2], message[3]!),
-        [path, appdataString, downloadPath, outPath]);
+    var res = await compute<List<Object?>, Object?>(
+        (message) => _exportData(message[0] as String, message[1] as String,
+            message[2] as String?, message[3] as String, message[4] as int),
+        [path, appdataString, downloadPath, outPath, appdata.parallelIoMode]);
 
-    if (res != null) {
+    if (res is String) {
       throw Exception(res);
+    }
+    if (res is Map) {
+      LogManager.addLog(
+          LogLevel.info, "Perf/Export", "导出 ${res["summary"]}");
     }
   } catch (e, s) {
     LogManager.addLog(LogLevel.error, "IO", "$e\n$s");
@@ -380,13 +552,67 @@ Future<String> exportDataToFile(bool includeDownload, String outPath) async {
   return outPath;
 }
 
-Future<bool> runExportData(bool includeDownload) async {
+/// 导出备份的默认文件名: 类别 + 日期, 例如 `PicaComic_全部数据_2026-12-06.picadata`。
+///
+/// 以前固定叫 `userdata.picadata`, 下载目录里攒几份之后完全分不清哪份是哪天、
+/// 含不含下载内容。
+String exportFileName(bool includeDownload) {
+  final now = DateTime.now();
+  String two(int v) => v.toString().padLeft(2, "0");
+  final kind = includeDownload ? "全部数据" : "用户数据";
+  return "PicaComic_${kind}_${now.year}-${two(now.month)}-${two(now.day)}"
+      ".picadata";
+}
+
+/// 清掉缓存目录里残留的旧导出包。
+///
+/// 文件名带上日期后每次导出都会产生新文件, 而保存对话框被取消或复制失败时
+/// 缓存文件不会删, 不清理会越攒越多 (GB 级的备份很占空间)。
+void _cleanupStaleExports(String keep) {
   try {
-    var outPath = '${App.cachePath}/userdata.picadata';
+    final dir = Directory(App.cachePath);
+    if (!dir.existsSync()) {
+      return;
+    }
+    for (final entry in dir.listSync()) {
+      if (entry is! File) {
+        continue;
+      }
+      final name = entry.uri.pathSegments.last;
+      if (name == keep) {
+        continue;
+      }
+      // 只清带 PicaComic_ 前缀的导出包: WebDAV 上传用的是 userdata.picadata,
+      // 那是另一条流程的临时文件, 不能在这里误删。
+      if (name.startsWith("PicaComic_") && name.endsWith(".picadata")) {
+        entry.deleteIgnoreError();
+      }
+    }
+  } catch (e) {
+    LogManager.addLog(LogLevel.error, "export", "cleanup stale exports: $e");
+  }
+}
+
+Future<bool> runExportData(bool includeDownload) async {
+  final awake = appdata.ioKeepAwake;
+  if (awake) {
+    beginIoKeepAwake();
+  }
+  // 打包 15GB 要几分钟，通知栏给个"还在跑"的凭据
+  notifications.showBackupProgress(
+      title: "正在导出用户数据".tl, content: "正在打包, 数据较多时需要几分钟".tl);
+  var ok = false;
+  var canceled = false;
+  try {
+    final fileName = exportFileName(includeDownload);
+    _cleanupStaleExports(fileName);
+    var outPath = '${App.cachePath}/$fileName';
     if (App.isDesktop) {
       final FileSaveLocation? result =
-          await getSaveLocation(suggestedName: 'userData.picadata');
+          await getSaveLocation(suggestedName: fileName);
       if (result == null) {
+        // 用户在保存对话框按了取消：不算失败，也不该留下"导出完成"的通知
+        canceled = true;
         return true;
       }
       outPath = result.path;
@@ -403,17 +629,35 @@ Future<bool> runExportData(bool includeDownload) async {
     );
 
     if (App.isMobile) {
+      // 保存对话框之后的实际复制由系统完成，15GB 也要几十秒
+      notifications.showBackupProgress(
+          title: "正在导出用户数据".tl, content: "正在保存备份文件".tl);
       var params = SaveFileDialogParams(sourceFilePath: outPath);
       await FlutterFileDialog.saveFile(params: params);
       File(outPath).delete();
     }
 
     dialog.close();
+    ok = true;
   } catch (e, s) {
     LogManager.addLog(LogLevel.error, "IO", "$e\n$s");
-    return false;
+    ok = false;
+  } finally {
+    // 打包十几分钟期间设备不能睡: 一睡, 进度条就停在原地
+    if (awake) {
+      endIoKeepAwake();
+    }
+    if (canceled) {
+      notifications.cancelBackupProgress();
+    } else {
+      notifications.showBackupResult(
+        title: ok ? "导出完成".tl : "导出失败".tl,
+        content: ok ? "备份文件已生成".tl : "导出失败, 可在日志中查看原因".tl,
+        success: ok,
+      );
+    }
   }
-  return true;
+  return ok;
 }
 
 /// 导入的四个阶段。文案见 [ImportStage.label]，由调用方负责本地化。
@@ -465,6 +709,62 @@ enum ImportStage {
 /// 最多只是返回 false，不会让 App 卡在不可取消的弹窗里。
 Future<bool> importData([String? filePath,
     void Function(ImportProgress progress)? onProgress]) async {
+  final awake = appdata.ioKeepAwake;
+  if (awake) {
+    beginIoKeepAwake();
+  }
+  // 备份动辄十几分钟，通知栏留一份进度：用户切出去、锁屏后
+  // 也能确认还在跑，不用反复切回来盯进度条。
+  var lastNotify = 0;
+  void notifyProgress(ImportProgress p) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    // 进度本身 100ms 一次，通知是跨进程调用，降到 500ms 一次足够
+    if (now - lastNotify < 500) {
+      return;
+    }
+    lastNotify = now;
+    final fraction = p.fraction;
+    // 进度条用百分比而不是字节：15GB 的字节数超过 int32，
+    // 插件 Android 侧按 Integer 解析会抛 ClassCastException（通知直接不更新）。
+    notifications.showBackupProgress(
+      title: "正在导入用户数据".tl,
+      content: fraction == null
+          ? p.stage.label.tl
+          : "${p.stage.label.tl} ${(fraction * 100).round()}%",
+      progress: fraction == null ? null : (fraction * 100).round(),
+      total: fraction == null ? null : 100,
+    );
+  }
+
+  notifications.showBackupProgress(
+      title: "正在导入用户数据".tl, content: "准备中".tl);
+  var ok = false;
+  try {
+    ok = await _importData(filePath, (progress) {
+      onProgress?.call(progress);
+      notifyProgress(progress);
+    });
+  } catch (e, s) {
+    // 调用方（设置页 / WebDAV 同步）以前各自兜底，这里统一收口，
+    // 至少保证结果通知一定会发出去。
+    LogManager.addLog(LogLevel.error, "importData", "import failed: $e\n$s");
+    ok = false;
+  } finally {
+    // 复制 + 解压 + 写库全程要几分钟, 中途休眠会让进度卡死
+    if (awake) {
+      endIoKeepAwake();
+    }
+  }
+  notifications.showBackupResult(
+    title: ok ? "导入完成".tl : "导入失败".tl,
+    content: ok ? "用户数据已恢复".tl : "导入失败, 可在日志中查看原因".tl,
+    success: ok,
+  );
+  return ok;
+}
+
+Future<bool> _importData([String? filePath,
+    void Function(ImportProgress progress)? onProgress]) async {
   final enableCheck = filePath != null;
   final path = (await getApplicationSupportDirectory()).path;
   var pickedCopy = false;
@@ -505,7 +805,11 @@ Future<bool> importData([String? filePath,
     // 缓存副本是我们自己复制进来的，导入一结束就删：
     // GB 级的备份留在 cache 里会把用户的存储吃光。
     if (pickedCopy) {
+      final w = Stopwatch()..start();
       await File(pickedPath).deleteIgnoreError();
+      // TEMP(perf): 15GB 的删除也在「合并」到弹窗消失这段时间里，得单独看
+      LogManager.addLog(
+          LogLevel.info, "Perf/Merge", "删缓存副本 ${w.elapsedMilliseconds}ms");
     }
   }
 }
@@ -562,6 +866,17 @@ Future<bool> _importFromFile(
         "failed to dispose download manager: $e\n$s");
   }
 
+  // TEMP(perf): 合并阶段分段计时，用来定位「合并 318s」到底花在哪。测完删。
+  final perf = <String>[];
+  final perfWatch = Stopwatch()..start();
+  var perfLast = 0;
+  int perfLap() {
+    final now = perfWatch.elapsedMilliseconds;
+    final d = now - perfLast;
+    perfLast = now;
+    return d;
+  }
+
   String? data;
   try {
     data = await _runImportTask(<String>[
@@ -571,15 +886,21 @@ Future<bool> _importFromFile(
       downloadPath,
       appdata.settings[46],
       enableCheck ? "1" : "0",
+      appdata.parallelIoMode.toString(),
     ], onProgress: onProgress);
+    perf.add("导入任务 ${perfLap()}ms");
   } catch (e, s) {
     LogManager.addLog(LogLevel.error, "importData", "$e\n$s");
     data = null;
+    perfLap();
   } finally {
     // 清理临时目录和旧版本残留，任何清理失败都不能影响返回值
     await Directory(tempDir).deleteIgnoreError(recursive: true);
+    final tCleanTemp = perfLap();
     await Directory("$path/dataTemp").deleteIgnoreError(recursive: true);
+    final tCleanOld = perfLap();
     await _restoreAfterImport();
+    perf.add("清temp $tCleanTemp / 清旧temp $tCleanOld / restore ${perfLap()}");
   }
 
   if (data == null || data.isEmpty) {
@@ -605,6 +926,7 @@ Future<bool> _importFromFile(
         LogLevel.error, "importData", "failed to decode appdata: $e\n$s");
     return false;
   }
+  perf.add("json解析 ${perfLap()}ms");
 
   try {
     final settings = json["settings"] as List;
@@ -625,38 +947,66 @@ Future<bool> _importFromFile(
 
   // 5. 合并：先写 appdata，再合并历史与本地收藏
   onProgress?.call(const ImportProgress(ImportStage.merging, 1, 4));
-  bool dataReadRes;
+  final webdavBefore = appdata.settings[45];
+  // 合并期间关掉云端同步。这些子库的写入是逐条 saveData()/Webdav.uploadData()，
+  // 而一次同步会先把整包导出（GB 级要几分钟）再上传，导入时被触发是灾难。
+  final webdavWasMuted = Webdav.muted;
+  Webdav.muted = true;
   try {
-    dataReadRes = appdata.readDataFromJson(json);
-  } catch (e, s) {
-    LogManager.addLog(
-        LogLevel.error, "Appdata", "readDataFromJson failed: $e\n$s");
-    dataReadRes = false;
-  }
-  if (!dataReadRes) {
-    LogManager.addLog(
-        LogLevel.error, "Appdata", "appdata.readDataFromJson(json) failed");
-    return false;
-  }
-  onProgress?.call(const ImportProgress(ImportStage.merging, 2, 4));
+    bool dataReadRes;
+    try {
+      dataReadRes = appdata.readDataFromJson(json);
+    } catch (e, s) {
+      LogManager.addLog(
+          LogLevel.error, "Appdata", "readDataFromJson failed: $e\n$s");
+      dataReadRes = false;
+    }
+    final tAppdata = perfLap();
+    if (!dataReadRes) {
+      LogManager.addLog(
+          LogLevel.error, "Appdata", "appdata.readDataFromJson(json) failed");
+      return false;
+    }
+    onProgress?.call(const ImportProgress(ImportStage.merging, 2, 4));
 
-  // 这些子库可能来自旧版本，失败不影响导入结果
-  try {
-    await LocalFavoritesManager().readData();
-    LocalFavoritesManager().updateUI();
-  } catch (e, s) {
-    LogManager.addLog(
-        LogLevel.error, "importData", "failed to read local favorites: $e\n$s");
+    // 这些子库可能来自旧版本，失败不影响导入结果
+    try {
+      await LocalFavoritesManager().readData();
+      LocalFavoritesManager().updateUI();
+    } catch (e, s) {
+      LogManager.addLog(LogLevel.error, "importData",
+          "failed to read local favorites: $e\n$s");
+    }
+    final tFav = perfLap();
+    onProgress?.call(const ImportProgress(ImportStage.merging, 3, 4));
+    try {
+      await HistoryManager().tryUpdateDb();
+    } catch (e, s) {
+      LogManager.addLog(
+          LogLevel.error, "importData", "failed to read history: $e\n$s");
+    }
+    final tHistory = perfLap();
+    onProgress?.call(const ImportProgress(ImportStage.merging, 4, 4));
+
+    // TEMP(perf): 导入小结。写日志页一份，同时落盘到下载目录方便 adb 直读
+    // （应用 files 目录在 Android 13 上 adb 读不到）。
+    final summary = "全流程 ${perfWatch.elapsedMilliseconds}ms | ${perf.join(' | ')}"
+        " | 合并细分: appdata $tAppdata 收藏 $tFav 历史 $tHistory"
+        " | webdav 导入前=${webdavBefore.isEmpty ? "无" : "有"}"
+        " 导入后=${appdata.settings[45].isEmpty ? "无" : "有"}";
+    LogManager.addLog(LogLevel.info, "Perf/Merge", summary);
+    try {
+      File("$downloadPath/import_perf.txt").writeAsStringSync(
+          "${DateTime.now().toIso8601String()} $summary\n",
+          mode: FileMode.append,
+          flush: true);
+    } catch (_) {
+      // 下载目录不可写就算了，日志页里也有一份
+    }
+    return true;
+  } finally {
+    Webdav.muted = webdavWasMuted;
   }
-  onProgress?.call(const ImportProgress(ImportStage.merging, 3, 4));
-  try {
-    await HistoryManager().tryUpdateDb();
-  } catch (e, s) {
-    LogManager.addLog(
-        LogLevel.error, "importData", "failed to read history: $e\n$s");
-  }
-  onProgress?.call(const ImportProgress(ImportStage.merging, 4, 4));
-  return true;
 }
 
 /// 导入结束后把被 dispose 的服务重新拉起来，每一步都单独兜底。
@@ -714,9 +1064,17 @@ Future<String?> _pickBackupFile(
 }
 
 /// 旧的 zip_flutter / archive 解压路径在大备份上会闪退，这里统一走流式实现。
-Future<void> _extractZip(String zipPath, String dest,
-        {void Function(int done, int total)? onProgress}) =>
-    extractZipStreaming(zipPath, dest, onProgress: onProgress);
+///
+/// [ioMode] 与导出共用同一个设置项：0 自动、1 强制串行、2 强制并行。
+///
+/// 返回解压的分段耗时统计，用于判断并行化收益。
+Future<ZipExtractStats> _extractZip(String zipPath, String dest,
+    {void Function(int done, int total)? onProgress, int ioMode = 0}) async {
+  final stats = ZipExtractStats();
+  await extractZipStreaming(zipPath, dest,
+      onProgress: onProgress, stats: stats, ioMode: ioMode);
+  return stats;
+}
 
 /// 在独立 isolate 里跑导入任务，并把解压进度回传到主 isolate。
 ///
@@ -751,6 +1109,21 @@ Future<String?> _runImportTask(List<String> args,
       if (msg["t"] == "r") {
         final value = msg["v"];
         completer.complete(value is String ? value : null);
+        return;
+      }
+      if (msg["t"] == "s") {
+        // 解压分段耗时：isolate 里的 LogManager 是独立实例, 写不到界面日志,
+        // 所以由 isolate 回传、在主 isolate 记录。
+        final stats = msg["v"];
+        LogManager.addLog(
+            LogLevel.info, "Perf/Import", "${stats["summary"] ?? stats}");
+        return;
+      }
+      if (msg["t"] == "a") {
+        // 写入（搬运）阶段的分段耗时，同样由主 isolate 记录
+        final stats = msg["v"];
+        LogManager.addLog(
+            LogLevel.info, "Perf/Apply", "${stats["summary"] ?? stats}");
         return;
       }
     }
@@ -798,18 +1171,29 @@ Future<String?> _runImportTask(List<String> args,
 ///
 /// 消息协议（Map）：
 /// - `{"t": "p", "s": 阶段名, "d": 已完成, "n": 总量}`：进度
+/// - `{"t": "s", "v": {...}}`：解压分段耗时统计
+/// - `{"t": "a", "v": {...}}`：写入（搬运）分段耗时统计
 /// - `{"t": "r", "v": 结果}`：最终结果
 void _importDataTaskEntry(List<Object> args) async {
   final port = args[0] as SendPort;
   final input = args[1] as List<String>;
-  final result = await _importDataTask(input, (stage, done, total) {
-    port.send(<String, Object>{
-      "t": "p",
-      "s": stage.name,
-      "d": done,
-      "n": total,
-    });
-  });
+  final result = await _importDataTask(
+    input,
+    (stage, done, total) {
+      port.send(<String, Object>{
+        "t": "p",
+        "s": stage.name,
+        "d": done,
+        "n": total,
+      });
+    },
+    (stats) {
+      port.send(<String, Object>{"t": "s", "v": stats});
+    },
+    (stats) {
+      port.send(<String, Object>{"t": "a", "v": stats});
+    },
+  );
   port.send(<String, Object>{"t": "r", "v": result});
 }
 
@@ -822,22 +1206,27 @@ ImportStage _stageFromName(String? name) => ImportStage.values.firstWhere(
 ///
 /// 返回空字符串表示因版本检查而跳过；内容不合法时抛异常，由调用方捕获。
 Future<String> _importDataTask(List<String> args,
-    [void Function(ImportStage stage, int done, int total)? onProgress]) async {
+    [void Function(ImportStage stage, int done, int total)? onProgress,
+    void Function(Map<String, Object?> stats)? onStats,
+    void Function(Map<String, Object?> stats)? onApplyStats]) async {
   final path = args[0];
   final filePath = args[1];
   final tempDir = args[2];
   final downloadPath = args[3];
   final currentVersion = args[4];
   final enableCheck = args[5] == "1";
+  final ioMode = int.tryParse(args[6]) ?? 0;
 
   final temp = Directory(tempDir);
   if (temp.existsSync()) {
     temp.deleteSync(recursive: true);
   }
   // 流式解压：内存占用与备份体积无关，GB 级备份也不会撑爆 isolate。
-  await _extractZip(filePath, tempDir,
+  final extractStats = await _extractZip(filePath, tempDir,
+      ioMode: ioMode,
       onProgress: (done, total) =>
           onProgress?.call(ImportStage.extracting, done, total));
+  onStats?.call(extractStats.toJson());
 
   final appdataFile = File("$tempDir/appdata");
   if (!appdataFile.existsSync()) {
@@ -858,6 +1247,7 @@ Future<String> _importDataTask(List<String> args,
 
   // 后面几步是纯文件操作，也报一下，免得解压完 100% 卡住不动
   onProgress?.call(ImportStage.applying, 0, 4);
+  final applySw = Stopwatch()..start();
 
   // 旧版本可能把内容放在别的目录名里，统一归到 download 下
   final downloadDir = Directory("$tempDir/download");
@@ -869,6 +1259,7 @@ Future<String> _importDataTask(List<String> args,
       item.renameSync("${downloadDir.path}/${item.name}");
     }
   }
+  final tNormalize = applySw.elapsedMilliseconds;
 
   onProgress?.call(ImportStage.applying, 1, 4);
   final localFavorite = File("$tempDir/localFavorite");
@@ -900,21 +1291,82 @@ Future<String> _importDataTask(List<String> args,
   if (cookies.existsSync()) {
     cookies.copySync("$path/cookies.db");
   }
+  final tDbs = applySw.elapsedMilliseconds - tNormalize;
 
   onProgress?.call(ImportStage.applying, 3, 4);
+  var deleteTargetMs = 0;
+  var deleteSourceMs = 0;
+  var renameMs = 0;
+  DirCopyStats? copyStats;
   final downloadData = Directory("$tempDir/download");
   if (downloadData.existsSync()) {
-    final target = Directory(downloadPath);
+    // 路径里可能带尾部斜杠，rename 的目标必须是干净的路径
+    final targetPath = _stripTrailingSep(downloadPath);
+    final target = Directory(targetPath);
+    // 目标目录在公共存储上，旧的多媒体文件可能上万个，递归删除在 FUSE 上
+    // 也要十几秒，这里同样并行 unlink。删不掉的文件会让后面复制报错，
+    // 所以失败时退回一次整体删除（宁可慢，也不要留下半新半旧的目录）。
+    final delSw = Stopwatch()..start();
     if (target.existsSync()) {
-      target.deleteSync(recursive: true);
+      try {
+        await deleteTreeParallel(target, ioMode: ioMode);
+      } catch (e, s) {
+        LogManager.addLog(
+            LogLevel.warning, "importData", "并行清理旧目录失败: $e\n$s");
+        target.deleteSync(recursive: true);
+      }
     }
+    deleteTargetMs = delSw.elapsedMilliseconds;
+
+    // 下载目录默认在应用私有空间 (/data)，和解压的临时目录同一个文件系统，
+    // 这种情况整棵改名即可 —— 15GB 是 O(1)，不必真的读一遍写一遍。
+    // 用户把下载目录改到 /sdcard 时会抛 EXDEV，落到下面的并行复制。
+    final mvSw = Stopwatch()..start();
+    var renamed = false;
+    if (!target.existsSync()) {
+      try {
+        downloadData.renameSync(targetPath);
+        renamed = true;
+      } on FileSystemException catch (e) {
+        LogManager.addLog(LogLevel.info, "importData",
+            "同盘改名不可用，退回复制: ${e.osError?.message ?? e.message}");
+      }
+    }
+    renameMs = mvSw.elapsedMilliseconds;
+
+    if (renamed) {
+      // 改名之后源已经不存在了，别再 delete，否则会把刚搬过去的目录删掉
+      deleteSourceMs = 0;
+      onProgress?.call(ImportStage.applying, 4, 4);
+      onApplyStats?.call(<String, Object?>{
+        "summary": "写入 ${applySw.elapsedMilliseconds}ms"
+            " | 归一化 ${tNormalize}ms 子库 ${tDbs}ms"
+            " 删旧目录 ${deleteTargetMs}ms 改名 ${renameMs}ms"
+            " | 调度 同盘改名(未复制)",
+      });
+      return jsonString;
+    }
+
     target.createSync(recursive: true);
-    // 临时目录位于应用私有空间 (/data), 目标目录通常在公共存储 (/sdcard),
-    // 两者不是同一个文件系统, rename 会抛 EXDEV, 所以只能复制后删除.
-    await copyDirectory(downloadData, target);
+    // 复制走并行池：LPT 分派 + 每线程 1MB 缓冲，进度按字节回传。
+    copyStats = await copyTreeParallel(downloadData, target,
+        ioMode: ioMode,
+        onProgress: (done, total) =>
+            onProgress?.call(ImportStage.applying, done, total));
+    final delSrcSw = Stopwatch()..start();
     await downloadData.deleteIgnoreError(recursive: true);
+    deleteSourceMs = delSrcSw.elapsedMilliseconds;
   }
   onProgress?.call(ImportStage.applying, 4, 4);
+
+  if (copyStats != null) {
+    onApplyStats?.call(<String, Object?>{
+      "summary": "写入 ${applySw.elapsedMilliseconds}ms"
+          " | 归一化 ${tNormalize}ms 子库 ${tDbs}ms"
+          " 删旧目录 ${deleteTargetMs}ms 删源 ${deleteSourceMs}ms"
+          " | ${copyStats.summary}",
+    });
+  }
 
   return jsonString;
 }
@@ -983,6 +1435,16 @@ Future<String?> getDataFromUserSelectedFile(List<String> extensions) async {
 
 extension FileExtension on File {
   String get name => uri.pathSegments.last;
+}
+
+/// 去掉末尾的路径分隔符：`rename` 的目标带尾斜杠在部分实现上会失败。
+String _stripTrailingSep(String path) {
+  var p = path;
+  while (p.length > 1 &&
+      (p.endsWith('/') || p.endsWith('\\'))) {
+    p = p.substring(0, p.length - 1);
+  }
+  return p;
 }
 
 String bytesLengthToReadableSize(int size) {

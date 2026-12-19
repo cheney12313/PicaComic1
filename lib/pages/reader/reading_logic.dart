@@ -62,7 +62,10 @@ class ComicReadingPageLogic extends StateController {
   bool translateAll = false;
 
   /// 开启翻译后, 在后台提前翻译本章的页面.
-  BatchTranslation? translationBatch;
+  TranslationTask? translationTask;
+
+  /// 阅读器页面已关闭.
+  bool closed = false;
 
   /// 当前章节第 [index] 页(从 0 开始)是否显示译文.
   bool isTranslated(int index) => translateAll;
@@ -75,7 +78,7 @@ class ComicReadingPageLogic extends StateController {
   var focusNode = FocusNode();
 
   static int _getIndex(int initPage) {
-    if (appdata.settings[9] == "5" || appdata.settings[9] == "6") {
+    if (appdata.readingMethod == "5" || appdata.readingMethod == "6") {
       return initPage % 2 == 1 ? initPage : initPage - 1;
     } else {
       return initPage;
@@ -83,7 +86,7 @@ class ComicReadingPageLogic extends StateController {
   }
 
   static int _getPage(int initPage) {
-    if (appdata.settings[9] == "5" || appdata.settings[9] == "6") {
+    if (appdata.readingMethod == "5" || appdata.readingMethod == "6") {
       return (initPage + 2) ~/ 2;
     } else {
       return initPage;
@@ -91,6 +94,9 @@ class ComicReadingPageLogic extends StateController {
   }
 
   ComicReadingPageLogic(this.order, this.data, int initialPage, this.updateHistory){
+    // 先确定这本漫画实际使用的阅读方式 (单独设置优先, 否则跟随全局),
+    // 后面的页码/双页换算都依赖它.
+    appdata.beginReadingSession(data.sourceKey, data.id);
     if(initialPage <= 0){
       initialPage = 1;
     }
@@ -189,7 +195,7 @@ class ComicReadingPageLogic extends StateController {
   }
 
   ReadingMethod get readingMethod =>
-      ReadingMethod.values[int.parse(appdata.settings[9]) - 1];
+      ReadingMethod.values[int.parse(appdata.readingMethod) - 1];
 
   void jumpToNextPage() {
     if (readingMethod.index < 3) {
@@ -358,7 +364,7 @@ class ComicReadingPageLogic extends StateController {
 
   void handleKeyboard(KeyEvent event) {
     if(event is KeyDownEvent || event is KeyRepeatEvent){
-      bool reverse = appdata.settings[9] == "2" || appdata.settings[9] == "6";
+      bool reverse = appdata.readingMethod == "2" || appdata.readingMethod == "6";
       switch (event.logicalKey) {
         case LogicalKeyboardKey.arrowDown:
         case LogicalKeyboardKey.arrowRight:

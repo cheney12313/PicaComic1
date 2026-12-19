@@ -180,14 +180,23 @@ final jm = ComicSource.named(
     registerWebsite: "https://18comic.vip/signup",
     login: (account, pwd) async {
       var res = await jmNetwork.login(account, pwd);
-      var a = <String>[account, pwd];
+      if (res.error) {
+        // 登录失败时不能写入 account，否则账号管理会显示成「已登录」，
+        // 实际保存的是错误密码，之后所有需要登录的接口都会失败
+        return res;
+      }
       var source = ComicSource.find('jm')!;
-      source.data['account'] = a;
-      source.saveData();
+      source.data['account'] = <String>[account, pwd];
+      await source.saveData();
       return res;
     },
     logout: () {
       jmNetwork.logout();
+      // 清掉用户名/ID，避免下次登录失败时界面上还显示上一个账号的名字
+      var source = ComicSource.find('jm')!;
+      source.data['name'] = null;
+      source.data['id'] = null;
+      source.saveData();
     },
     infoItems: [
       AccountInfoItem(
@@ -228,7 +237,7 @@ final jm = ComicSource.named(
       loadPage: (page) => JmNetwork().getLatest(page),
     ),
   ],
-  idMatcher: RegExp(r"^(\d+|jm\d+)$"),
+  idMatcher: RegExp(r"^(jm)?\d+$", caseSensitive: false),
   searchPageData: SearchPageData.named(
     loadPage: (keyword, page, options) {
       return JmNetwork().searchNew(
@@ -253,7 +262,9 @@ final jm = ComicSource.named(
     ],
   ),
   comicPageBuilder: (context, id, cover) {
-    return JmComicPage(id);
+    // The search box passes "JM123" as typed; the API wants the bare number.
+    return JmComicPage(
+        id.trim().replaceFirst(RegExp('^jm', caseSensitive: false), ''));
   },
 );
 

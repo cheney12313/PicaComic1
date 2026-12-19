@@ -139,7 +139,7 @@ class TapController {
       });
     }
 
-    if (appdata.settings[9] == "4") {
+    if (appdata.readingMethod == "4") {
       logic.scrollManager!.tapDown(event);
     }
 
@@ -219,7 +219,7 @@ class TapController {
 
     _tapDownPointer = null;
 
-    if (appdata.settings[9] == "4") {
+    if (appdata.readingMethod == "4") {
       logic.scrollManager!.tapUp(detail);
     }
 
@@ -265,7 +265,7 @@ class TapController {
         _tapDownPointer = null;
       }
     }
-    if (appdata.settings[9] == "4" &&
+    if (appdata.readingMethod == "4" &&
         logic.scrollManager!.fingers != 2) {
       logic.scrollManager!.addOffset(event.delta);
     }
@@ -283,7 +283,7 @@ class TapController {
         }
         next ? logic.jumpToNextPage() : logic.jumpToLastPage();
       }
-      switch (appdata.settings[9]) {
+      switch (appdata.readingMethod) {
         case "1":
         case "5":
           detail.position.dx > MediaQuery.of(context).size.width * (1 - range)

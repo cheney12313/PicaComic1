@@ -235,3 +235,66 @@ class _SelectTileState extends State<_SelectTile> {
     );
   }
 }
+
+/// 并行导入导出的策略选择: 自动 / 关闭 / 强制并行.
+///
+/// 单独写一个组件而不是用 [SelectSettingWithAppdata]: 三个选项的中文比较长,
+/// 下拉框固定 136px 宽会截断, 这里用弹窗列表更清楚.
+class ParallelIoSetting extends StatefulWidget {
+  const ParallelIoSetting({super.key});
+
+  @override
+  State<ParallelIoSetting> createState() => _ParallelIoSettingState();
+}
+
+class _ParallelIoSettingState extends State<ParallelIoSetting> {
+  static const _labels = [
+    "自动",
+    "关闭",
+    "强制并行",
+  ];
+
+  static const _descriptions = [
+    "按备份规模自行判断, 小备份仍走单线程",
+    "始终单线程, 与旧版本行为一致",
+    "不管规模都并行, 仅建议在慢速存储上使用",
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final mode = appdata.parallelIoMode;
+    return ListTile(
+      leading: const Icon(Icons.bolt),
+      title: Text("并行导入导出".tl),
+      subtitle: Text("${_labels[mode].tl} · ${_descriptions[mode].tl}"),
+      trailing: const Icon(Icons.arrow_right),
+      onTap: () {
+        showDialog(
+          context: context,
+          builder: (dialogContext) => SimpleDialog(
+            title: Text("并行导入导出".tl),
+            children: List.generate(
+              3,
+              (i) => RadioListTile<int>(
+                value: i,
+                groupValue: mode,
+                title: Text(_labels[i].tl),
+                subtitle: Text(_descriptions[i].tl),
+                onChanged: (value) {
+                  Navigator.of(dialogContext).pop();
+                  if (value == null || value == mode) {
+                    return;
+                  }
+                  setState(() {
+                    appdata.settings[91] = value.toString();
+                    appdata.writeData();
+                  });
+                },
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}

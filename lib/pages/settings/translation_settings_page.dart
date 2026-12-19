@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:pica_comic/components/components.dart';
 import 'package:pica_comic/foundation/app.dart';
+import 'package:pica_comic/foundation/page_translation/model_catalog.dart';
 import 'package:pica_comic/foundation/page_translation/model_store.dart';
 import 'package:pica_comic/foundation/page_translation/page_translation_service.dart';
 import 'package:pica_comic/foundation/page_translation/translation_settings.dart';
 import 'package:pica_comic/foundation/page_translation/translator.dart';
+import 'package:pica_comic/pages/settings/translation_tasks_page.dart';
 import 'package:pica_comic/tools/translations.dart';
 
 String translatorKindLabel(TranslatorKind kind) => switch (kind) {
@@ -104,6 +106,44 @@ class _TranslationSettingsPageState extends State<TranslationSettingsPage> {
               },
             ),
           ),
+          ListTile(
+            leading: const Icon(Icons.text_rotation_none),
+            title: Text('译文方向'.tl),
+            trailing: DropdownButton<TranslationOrientation>(
+              value: settings.orientation,
+              underline: const SizedBox(),
+              items: [
+                DropdownMenuItem(
+                    value: TranslationOrientation.followOriginal,
+                    child: Text('跟原文'.tl)),
+                DropdownMenuItem(
+                    value: TranslationOrientation.horizontal,
+                    child: Text('总是横排'.tl)),
+              ],
+              onChanged: (value) {
+                if (value != null) settings.setOrientation(value);
+              },
+            ),
+          ),
+          ListTile(
+            leading: const Icon(Icons.auto_fix_high),
+            title: Text('嵌字方式'.tl),
+            trailing: DropdownButton<TranslationLetteringMode>(
+              value: settings.letteringMode,
+              underline: const SizedBox(),
+              items: [
+                DropdownMenuItem(
+                    value: TranslationLetteringMode.erase,
+                    child: Text('擦掉原文再排'.tl)),
+                DropdownMenuItem(
+                    value: TranslationLetteringMode.cover,
+                    child: Text('用底色盖住'.tl)),
+              ],
+              onChanged: (value) {
+                if (value != null) settings.setLetteringMode(value);
+              },
+            ),
+          ),
           const Divider(),
           ListTile(title: Text('翻译服务'.tl)),
           for (var provider in settings.providers) _buildProvider(provider),
@@ -113,6 +153,12 @@ class _TranslationSettingsPageState extends State<TranslationSettingsPage> {
             onTap: _addProvider,
           ),
           const Divider(),
+          ListTile(
+            leading: const Icon(Icons.playlist_play),
+            title: Text('翻译任务'.tl),
+            trailing: const Icon(Icons.arrow_right),
+            onTap: () => context.to(() => const TranslationTasksPage()),
+          ),
           ListTile(
             leading: const Icon(Icons.edit_note),
             title: Text('翻译提示词'.tl),
@@ -144,11 +190,32 @@ class _TranslationSettingsPageState extends State<TranslationSettingsPage> {
   Widget _buildModels(bool supported) {
     String subtitle;
     Widget? trailing;
+    var downloadTotal = models.downloadTotal;
     if (models.isDownloading) {
       subtitle = '${'下载中'.tl} ${_megabytes(models.received)} / '
-          '${_megabytes(ModelStore.totalBytes)} MB';
+          '${_megabytes(downloadTotal)} MB';
       trailing = TextButton(
           onPressed: models.cancelDownload, child: Text('取消'.tl));
+    } else if (models.canUpgrade) {
+      subtitle = models.error != null
+          ? '${'下载失败'.tl}: ${models.error}'
+          : '有新的气泡检测模型, 找字更准, 约 @n MB'
+              .tlParams({'n': _megabytes(downloadTotal)});
+      trailing = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextButton(
+            onPressed: () => showConfirmDialog(
+                context, '删除文字识别模型'.tl, '删除后需要重新下载才能翻译'.tl, models.remove),
+            child: Text('删除'.tl),
+          ),
+          const SizedBox(width: 4),
+          FilledButton.tonal(
+            onPressed: supported ? models.download : null,
+            child: Text('更新'.tl),
+          ),
+        ],
+      );
     } else if (models.isInstalled) {
       subtitle = '已安装, 占用 @n MB'
           .tlParams({'n': _megabytes(models.installedBytes)});
@@ -161,7 +228,7 @@ class _TranslationSettingsPageState extends State<TranslationSettingsPage> {
       subtitle = models.error != null
           ? '${'下载失败'.tl}: ${models.error}'
           : '未安装, 约 @n MB'
-              .tlParams({'n': _megabytes(ModelStore.totalBytes)});
+              .tlParams({'n': _megabytes(downloadTotal)});
       trailing = FilledButton.tonal(
         onPressed: supported ? models.download : null,
         child: Text('下载'.tl),
@@ -180,7 +247,9 @@ class _TranslationSettingsPageState extends State<TranslationSettingsPage> {
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: LinearProgressIndicator(
-              value: (models.received / ModelStore.totalBytes).clamp(0.0, 1.0),
+              value: downloadTotal > 0
+                  ? (models.received / downloadTotal).clamp(0.0, 1.0)
+                  : null,
             ),
           ),
       ],
@@ -221,7 +290,21 @@ class _TranslationSettingsPageState extends State<TranslationSettingsPage> {
           for (var preset in translatorPresets)
             SimpleDialogOption(
               onPressed: () => Navigator.of(context).pop(preset),
-              child: Text(preset.name.tl),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(preset.name.tl),
+                  if (preset.url.isNotEmpty)
+                    Text(
+                      preset.url,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: context.colorScheme.outline,
+                      ),
+                    ),
+                ],
+              ),
             ),
         ],
       ),
@@ -377,15 +460,9 @@ class _ProviderEditPageState extends State<_ProviderEditPage> {
         }
         var picked = await showDialog<String>(
           context: context,
-          builder: (context) => SimpleDialog(
-            title: Text('选择模型'.tl),
-            children: [
-              for (var name in names)
-                SimpleDialogOption(
-                  onPressed: () => Navigator.of(context).pop(name),
-                  child: Text(name),
-                ),
-            ],
+          builder: (context) => _ModelPickerDialog(
+            modelIds: names,
+            provider: current,
           ),
         );
         if (picked != null) model.text = picked;
@@ -505,6 +582,246 @@ class _ProviderEditPageState extends State<_ProviderEditPage> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _ModelPickerDialog extends StatefulWidget {
+  const _ModelPickerDialog({
+    required this.modelIds,
+    required this.provider,
+  });
+
+  final List<String> modelIds;
+  final TranslatorProvider provider;
+
+  @override
+  State<_ModelPickerDialog> createState() => _ModelPickerDialogState();
+}
+
+class _ModelPickerDialogState extends State<_ModelPickerDialog> {
+  final _search = TextEditingController();
+  var _query = '';
+  final _probeErrors = <String, String?>{};
+  var _probing = false;
+  var _probedCount = 0;
+  var _probeTotal = 0;
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  Future<void> _probeTopModels() async {
+    if (_probing) return;
+    final candidates = rankModelsForTranslation(
+      widget.modelIds,
+      probeErrors: _probeErrors,
+    )
+        .where((m) =>
+            m.tier != ModelTier.unsuitable &&
+            m.tier != ModelTier.unavailable &&
+            !_probeErrors.containsKey(m.id))
+        .take(6)
+        .map((m) => m.id)
+        .toList();
+    if (candidates.isEmpty) return;
+    setState(() {
+      _probing = true;
+      _probedCount = 0;
+      _probeTotal = candidates.length;
+    });
+    for (final id in candidates) {
+      if (!mounted) return;
+      final error = await Translator(
+        widget.provider.copyWith(model: id),
+        systemPrompt: TranslationSettings.instance.prompt,
+      ).probeModel();
+      if (!mounted) return;
+      setState(() {
+        _probeErrors[id] = error;
+        _probedCount++;
+      });
+    }
+    if (mounted) setState(() => _probing = false);
+  }
+
+  Color _badgeBg(ColorScheme scheme, ModelTier tier) => switch (tier) {
+        ModelTier.recommended => scheme.primaryContainer,
+        ModelTier.quality => scheme.secondaryContainer,
+        ModelTier.reasoning => scheme.tertiaryContainer,
+        ModelTier.unsuitable => scheme.surfaceContainerHighest,
+        ModelTier.unavailable => scheme.errorContainer,
+        ModelTier.balanced => scheme.surfaceContainerHighest,
+      };
+
+  Color _badgeFg(ColorScheme scheme, ModelTier tier) => switch (tier) {
+        ModelTier.recommended => scheme.onPrimaryContainer,
+        ModelTier.quality => scheme.onSecondaryContainer,
+        ModelTier.reasoning => scheme.onTertiaryContainer,
+        ModelTier.unsuitable => scheme.outline,
+        ModelTier.unavailable => scheme.onErrorContainer,
+        ModelTier.balanced => scheme.onSurfaceVariant,
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final ranked = rankModelsForTranslation(
+      widget.modelIds,
+      probeErrors: _probeErrors,
+    );
+    final filtered = _query.isEmpty
+        ? ranked
+        : ranked.where((m) => m.id.toLowerCase().contains(_query)).toList();
+    return AlertDialog(
+      title: Text('选择模型'.tl),
+      content: SizedBox(
+        width: 480,
+        height: 460,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '已将适合翻译的模型排到前面。可点「检测可用」实测前 6 个，不能调用的会自动沉底。'.tl,
+              style: TextStyle(fontSize: 12, color: scheme.outline),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _search,
+                    decoration: InputDecoration(
+                      isDense: true,
+                      prefixIcon: const Icon(Icons.search, size: 18),
+                      hintText: '搜索模型名'.tl,
+                      border: const OutlineInputBorder(),
+                    ),
+                    onChanged: (value) =>
+                        setState(() => _query = value.trim().toLowerCase()),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton(
+                  onPressed: _probing ? null : _probeTopModels,
+                  child: Text(
+                    _probing ? '$_probedCount/$_probeTotal' : '检测可用'.tl,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: filtered.isEmpty
+                  ? Center(
+                      child: Text(
+                        '没有匹配的模型'.tl,
+                        style: TextStyle(color: scheme.outline),
+                      ),
+                    )
+                  : ListView.builder(
+                      itemCount: filtered.length,
+                      itemBuilder: (context, index) {
+                        final item = filtered[index];
+                        final muted = item.tier == ModelTier.unsuitable ||
+                            item.tier == ModelTier.unavailable;
+                        final verifiedOk = _probeErrors.containsKey(item.id) &&
+                            _probeErrors[item.id] == null;
+                        return InkWell(
+                          onTap: () => Navigator.of(context).pop(item.id),
+                          borderRadius: BorderRadius.circular(8),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 8),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        item.id,
+                                        style: TextStyle(
+                                          fontWeight:
+                                              item.tier == ModelTier.recommended
+                                                  ? FontWeight.w600
+                                                  : FontWeight.normal,
+                                          color: muted ? scheme.outline : null,
+                                        ),
+                                      ),
+                                    ),
+                                    if (verifiedOk) ...[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 6, vertical: 2),
+                                        decoration: BoxDecoration(
+                                          color: Colors.green
+                                              .withValues(alpha: 0.16),
+                                          borderRadius:
+                                              BorderRadius.circular(4),
+                                        ),
+                                        child: Text(
+                                          '可用'.tl,
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: Colors.green.shade700,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                    if (item.tier.label.isNotEmpty) ...[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 6, vertical: 2),
+                                        decoration: BoxDecoration(
+                                          color: _badgeBg(scheme, item.tier),
+                                          borderRadius:
+                                              BorderRadius.circular(4),
+                                        ),
+                                        child: Text(
+                                          item.tier.label.tl,
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: _badgeFg(scheme, item.tier),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                                if (item.note != null) ...[
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    item.note!.tl,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color:
+                                          item.tier == ModelTier.unavailable
+                                              ? scheme.error
+                                              : scheme.outline,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text('取消'.tl),
+        ),
+      ],
     );
   }
 }

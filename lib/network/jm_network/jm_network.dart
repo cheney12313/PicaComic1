@@ -17,6 +17,7 @@ import 'package:pica_comic/pages/pre_search_page.dart';
 import 'package:pointycastle/api.dart';
 import 'package:pointycastle/block/aes.dart';
 import 'package:pointycastle/block/modes/ecb.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../foundation/cache_manager.dart';
 import '../../foundation/log.dart';
@@ -97,6 +98,15 @@ class JmNetwork {
   static const domainSecret = [100, 105, 111, 115, 102, 106, 99, 107, 119, 112, 113, 112, 100, 102, 106, 107, 118, 110, 113, 81, 106, 115, 105, 107];
 
   static const kJmSecret = '185Hcomic3PAPP7R';
+
+  /// 网络层统一错误文案，登录页会把它直接弹出来
+  static const netErrorMessage = "网络连接失败，请检查网络或代理";
+
+  /// 请求失败是否值得刷新域名后重试（网络问题或接口域名失效）
+  static bool isDomainOrNetworkError(String? message) {
+    if (message == null) return false;
+    return message == netErrorMessage || message.contains("接口域名");
+  }
 
   static const builtInImgUrls = <String>[
     "https://cdn-msp3.jmapiproxy1.cc",
@@ -204,9 +214,19 @@ class JmNetwork {
     return const Res.error("Failed to get JM api domains");
   }
 
+  /// 探测当前可用的 API 域名。
+  ///
+  /// 只有返回 401 的域名才算可用（说明它是真正的禁漫 API 入口）。
+  /// 这里必须有超时：网络不通、或域名表过期（全是 404/503）时，
+  /// 没有任何探测会返回 401，原来的写法会永远等下去，
+  /// 表现就是点「继续」后登录页一直转圈、不报错。
   Future<int?> selectDomain() async {
     int time = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    var dio = Dio(getApiOptions(time, post: true));
+    var options = getApiOptions(time, post: true);
+    options.connectTimeout = const Duration(seconds: 5);
+    options.sendTimeout = const Duration(seconds: 5);
+    options.receiveTimeout = const Duration(seconds: 5);
+    var dio = Dio(options);
     dio.options.validateStatus = (status) {
       return true;
     };
@@ -234,7 +254,14 @@ class JmNetwork {
       } ();
     }
 
-    return completer.future;
+    try {
+      // 四个域名并发探测，最多等 8 秒，超时就用当前域名继续
+      return await completer.future.timeout(const Duration(seconds: 8));
+    } on TimeoutException {
+      LogManager.addLog(LogLevel.error, "Network",
+          "JM domain probing timeout, keep current domain: $baseUrl");
+      return null;
+    }
   }
 
   ///get请求, 返回Json数据中的data
@@ -316,17 +343,20 @@ class JmNetwork {
       if (kDebugMode) {
         print(e);
       }
-      if (e.type != DioExceptionType.unknown) {
-        return const Res.error("Network Error");
-      } else {
-        return Res.error(e.toString());
+      var code = e.response?.statusCode;
+      if (code != null) {
+        LogManager.addLog(LogLevel.error, "Network",
+            "JM request failed with HTTP $code: ${e.requestOptions.uri}");
+        return Res.error("服务器返回 HTTP $code（接口域名可能已失效）");
       }
+      LogManager.addLog(LogLevel.error, "Network", "$e");
+      return const Res.error(netErrorMessage);
     } catch (e, s) {
       if (kDebugMode) {
         print(e);
       }
       LogManager.addLog(LogLevel.error, "Network", "$e\n$s");
-      return const Res.error("Network Error");
+      return const Res.error(netErrorMessage);
     }
   }
 
@@ -574,6 +604,13 @@ class JmNetwork {
           continue;
         }
       }
+      // Searching an album id (also "JM123") returns no content, only the id
+      // to open, e.g. {"total": 1, "redirect_aid": 123, "content": []}.
+      final redirect = int.tryParse("${res.data["redirect_aid"]}");
+      if (comics.isEmpty && redirect != null && redirect > 0) {
+        final brief = await _albumBrief(redirect.toString());
+        if (brief != null) comics.add(brief);
+      }
       Future.delayed(const Duration(microseconds: 500), () {
         try {
           StateController.find<PreSearchController>().update();
@@ -586,15 +623,30 @@ class JmNetwork {
       //         ? 0
       //         : (int.parse(res.data["total"]) / res.data["content"].length)
       //             .ceil());
+      final perPage = (res.data["content"] as List).length;
       return Res(comics,
             subData: comics.isEmpty
                 ? 0
-                : ((res.data["total"] as num) / res.data["content"].length).ceil());
+                : perPage == 0
+                    ? 1
+                    : ((res.data["total"] as num) / perPage).ceil());
     } catch (e, s) {
       LogManager.addLog(LogLevel.error, "Data Analysis", "$e\n$s");
       Future.delayed(const Duration(microseconds: 500),
           () => StateController.find<PreSearchController>().update());
       return Res(null, errorMessage: e.toString());
+    }
+  }
+
+  /// The album [id] as a search result, or null when it cannot be loaded.
+  Future<JmComicBrief?> _albumBrief(String id) async {
+    try {
+      final info = await getComicInfo(id);
+      if (info.error) return null;
+      return JmComicBrief(info.data.id, info.data.author.join(' '),
+          info.data.name, info.data.description, []);
+    } catch (e) {
+      return null;
     }
   }
 
@@ -731,18 +783,37 @@ class JmNetwork {
   }
 
   Future<Res<bool>> login(String account, String pwd) async {
-
     if (appdata.settings[15] == "1") {
       var i = await selectDomain();
       if (i != null) {
         appdata.settings[17] = i.toString();
-        LogManager.addLog(LogLevel.info, "Network", "Selected JM API Stream ${i + 1}: ${domains[i]}");
+        LogManager.addLog(LogLevel.info, "Network",
+            "Selected JM API Stream ${i + 1}: ${domains[i]}");
+      } else {
+        // 探测失败不阻塞登录，先用手上这个域名试；失败后再刷新域名表
+        LogManager.addLog(LogLevel.error, "Network",
+            "No available JM API domain detected, fallback to $baseUrl");
       }
     }
     _performingLogin = true;
     try {
-      var res = await post("$baseUrl/login",
-          "username=${Uri.encodeComponent(account)}&password=${Uri.encodeComponent(pwd)}");
+      var res = await _postLogin(account, pwd);
+      if (res.error && isDomainOrNetworkError(res.errorMessage)) {
+        // 域名表是有时效的（内置域名会过期成 404），自动刷新一次再重试
+        var domainsRes = await getApiDomains();
+        if (!domainsRes.error) {
+          appdata.appSettings.jmApiDomains =
+              List<String>.from(domainsRes.data);
+          appdata.updateSettings();
+          LogManager.addLog(LogLevel.info, "Network",
+              "JM API domains refreshed: ${appdata.appSettings.jmApiDomains.join(',')}");
+          if (appdata.settings[15] == "1") {
+            var i = await selectDomain();
+            if (i != null) appdata.settings[17] = i.toString();
+          }
+          res = await _postLogin(account, pwd);
+        }
+      }
       if (res.error) {
         return Res(null, errorMessage: res.errorMessage);
       }
@@ -752,7 +823,9 @@ class JmNetwork {
       return const Res(true);
     } finally {
       _performingLogin = false;
-      await updateImgUrl(int.parse(appdata.settings[37]) + 1);
+      // 登录成功后同步图片分流不应拖住登录页返回，最多等 8 秒
+      await updateImgUrl(int.parse(appdata.settings[37]) + 1)
+          .timeout(const Duration(seconds: 8), onTimeout: () {});
       if (appdata.settings[88] == "1") {
         var res = await dailyChk();
         LogManager.addLog(
@@ -762,8 +835,15 @@ class JmNetwork {
                 ? "JM auto check-in failed\n${res.errorMessage}"
                 : "JM auto check-in succeed\n${res.subData}"
         );
+        await _notifyAutoCheckIn(res);
       }
     }
+  }
+
+  /// 真正发登录请求，返回解密后的 data（含 username / uid）
+  Future<Res<dynamic>> _postLogin(String account, String pwd) async {
+    return post("$baseUrl/login",
+        "username=${Uri.encodeComponent(account)}&password=${Uri.encodeComponent(pwd)}");
   }
 
   /// 使用储存的数据进行登录
@@ -1065,6 +1145,31 @@ class JmNetwork {
     } catch (e) {
       return Res(null, errorMessage: e.toString());
     }
+  }
+
+  /// 自动签到的结果通知。
+  ///
+  /// 登录流程一天可能跑好几次（启动自动登录、切账号、token 刷新），
+  /// 而用户只关心"今天签上了没有"，所以按自然日去重，一天最多一条。
+  Future<void> _notifyAutoCheckIn(Res<bool> res) async {
+    try {
+      final s = await SharedPreferences.getInstance();
+      final now = DateTime.now();
+      final day = "${now.year}-${now.month}-${now.day}";
+      if (s.getString("jmCheckInNotifyDay") == day) {
+        return;
+      }
+      await s.setString("jmCheckInNotifyDay", day);
+    } catch (e) {
+      // 拿不到存储也照发，宁可多一条通知
+      LogManager.addLog(LogLevel.warning, "Network", "check-in notify: $e");
+    }
+    await notifications.showCheckInResult(
+      success: !res.error,
+      platform: "禁漫天堂",
+      account: jm.data["name"]?.toString(),
+      detail: res.error ? res.errorMessage : res.subData?.toString(),
+    );
   }
 }
 

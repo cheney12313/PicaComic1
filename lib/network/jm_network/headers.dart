@@ -58,6 +58,10 @@ BaseOptions getApiOptions(int time,
   return BaseOptions(
       receiveDataWhenStatusError: true,
       connectTimeout: const Duration(seconds: 8),
+      // 只设 connectTimeout 不够：TCP 连上后服务器不回包（被墙丢包/黑洞）时
+      // dio 会无限等待，登录就会一直转圈。这里补上收发超时。
+      sendTimeout: const Duration(seconds: 20),
+      receiveTimeout: const Duration(seconds: 20),
       responseType: byte ? ResponseType.bytes : null,
       headers: {
         ...getBaseHeaders(),

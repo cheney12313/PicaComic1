@@ -9,6 +9,7 @@ import 'package:pica_comic/network/cookie_jar.dart';
 import 'package:pica_comic/network/htmanga_network/models.dart';
 import 'package:pica_comic/network/app_dio.dart';
 import 'package:pica_comic/network/res.dart';
+import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart';
 import 'package:pica_comic/pages/pre_search_page.dart';
 import 'package:pica_comic/tools/extensions.dart';
@@ -267,13 +268,22 @@ class HtmangaNetwork {
           .querySelector(
               "div.userwrap > div.asTB > div.asTBcell.uwthumb > img")!
           .attributes["src"]!;
-      coverPath = "https:$coverPath";
-      coverPath = coverPath.replaceRange(6, 8, "");
+      if (!coverPath.startsWith("http")) {
+        coverPath = "https://${coverPath.replaceFirst(RegExp(r'^/+'), '')}";
+      }
       var labels = document.querySelectorAll("div.asTBcell.uwconn > label");
       var category = labels[0].text.split("：")[1];
       var pages = int.parse(
           RegExp(r"\d+").firstMatch(labels[1].text.split("：")[1])![0]!);
-      var tagsDom = document.querySelectorAll("a.tagshow");
+      // Tags live inside div.addtags; on collection pages, chapter links in
+      // div.sr_compact also reuse the `a.tagshow` class.
+      var tagsDom = document.querySelectorAll("div.addtags a.tagshow");
+      if (tagsDom.isEmpty) {
+        tagsDom = document
+            .querySelectorAll("a.tagshow")
+            .where((e) => e.attributes["data-chid"] == null)
+            .toList();
+      }
       var tags = <String, String>{};
       for (var tag in tagsDom) {
         var link = tag.attributes["href"]!;
@@ -288,6 +298,48 @@ class HtmangaNetwork {
       avatar = "$baseUrl/$avatar";
       var uploadNum = int.parse(
           document.querySelector("div.asTBcell.uwuinfo > p > font")!.text);
+
+      var seriesBar = document.querySelector("#sr_pub");
+      var isCollection =
+          seriesBar != null || document.querySelector("div.sr_compact") != null;
+      if (isCollection) {
+        String? orderOf(dom.Document d) =>
+            d.querySelector("#sr_pub")?.attributes["data-order"];
+        var order = orderOf(document);
+        var chapters = _parseCollectionChapters(document);
+        var totalPages = _parseCollectionTotalPages(document, seriesBar);
+        var pageUrlTemplate = seriesBar?.attributes["data-pageurl"];
+        if (totalPages > 1) {
+          const batchSize = 4;
+          for (int start = 2; start <= totalPages; start += batchSize) {
+            int end = min(start + batchSize - 1, totalPages);
+            var batch = <Future<Res<String>>>[
+              for (int p = start; p <= end; p++)
+                get(_buildCollectionPageUrl(id, p, pageUrlTemplate),
+                    cache: false),
+            ];
+            var responses = await Future.wait(batch);
+            for (var pageRes in responses) {
+              if (pageRes.error) {
+                return Res(null, errorMessage: pageRes.errorMessage);
+              }
+              var page = parse(pageRes.data);
+              var pageOrder = orderOf(page);
+              if (pageOrder != null && order != null && pageOrder != order) {
+                return Res(null, errorMessage: "章节顺序不一致, 请重试".tl);
+              }
+              chapters.addAll(_parseCollectionChapters(page));
+            }
+          }
+        }
+        if (order == "desc") {
+          chapters = Map.fromEntries(chapters.entries.toList().reversed);
+        }
+        return Res(HtComicInfo(id, coverPath, name, category, pages, tags,
+            description, uploader, avatar, uploadNum, const [],
+            chapters: chapters));
+      }
+
       var photosDom = document.querySelectorAll("div.pic_box.tb > a > img");
       var photos = List<String>.generate(photosDom.length,
           (index) => "https:${photosDom[index].attributes["src"]!}");
@@ -298,6 +350,59 @@ class HtmangaNetwork {
       LogManager.addLog(LogLevel.error, "Data Analyse", "$e\n$s");
       return Res(null, errorMessage: e.toString());
     }
+  }
+
+  static Map<String, String> _parseCollectionChapters(dom.Document document) {
+    var chapters = <String, String>{};
+    for (var a in document.querySelectorAll("div.sr_compact > a")) {
+      var chId = a.attributes["data-chid"] ??
+          RegExp(r"(?<=-aid-)\d+").firstMatch(a.attributes["href"] ?? "")?[0];
+      if (chId == null || chId.isEmpty) continue;
+      var title = a.text.trim();
+      if (title.isEmpty) {
+        title = a.attributes["title"]?.trim() ?? "";
+      }
+      chapters[chId] = title.isEmpty ? chId : title;
+    }
+    if (chapters.isEmpty) {
+      for (var li in document.querySelectorAll("li[data-chid]")) {
+        var chId = li.attributes["data-chid"];
+        if (chId == null || chId.isEmpty) continue;
+        var epLabel = li.querySelector("span.sr_ep")?.text.trim() ?? "";
+        var titleText = li.querySelector("div.title a")?.text.trim() ?? "";
+        var title = [epLabel, titleText].where((s) => s.isNotEmpty).join(" ");
+        chapters[chId] = title.isEmpty ? chId : title;
+      }
+    }
+    return chapters;
+  }
+
+  static int _parseCollectionTotalPages(
+      dom.Document document, dom.Element? seriesBar) {
+    var total = int.tryParse(seriesBar?.attributes["data-total"] ?? "");
+    var per = int.tryParse(seriesBar?.attributes["data-per"] ?? "");
+    if (total != null && per != null && per > 0) {
+      return max(1, (total / per).ceil());
+    }
+    var maxPage = 1;
+    for (var link in document.querySelectorAll("div.f_left.paginator > a")) {
+      var p = int.tryParse(link.text.trim());
+      if (p != null && p > maxPage) {
+        maxPage = p;
+      }
+    }
+    return maxPage;
+  }
+
+  static String _buildCollectionPageUrl(
+      String id, int page, String? pageUrlTemplate) {
+    if (pageUrlTemplate != null && pageUrlTemplate.isNotEmpty) {
+      var url = pageUrlTemplate
+          .replaceAll("%5B%23page%23%5D", "$page")
+          .replaceAll("[#page#]", "$page");
+      return Uri.parse("$baseUrl/").resolve(url).toString();
+    }
+    return "$baseUrl/photos-index-page-$page-aid-$id.html";
   }
 
   Future<Res<List<String>>> getThumbnails(String id, int page) async {
@@ -323,10 +428,43 @@ class HtmangaNetwork {
       return Res(null, errorMessage: res.errorMessage);
     }
     try {
-      var urls = RegExp(r"(?<=//)[\w./\[\]()-]+").allMatches(res.data);
+      // 图集页把图片列表写在 document.writeln 的 JS 里：
+      //   var fast_img_host="";
+      //   var imglist = [{ url: fast_img_host+"//img5.qy0.ru/data/.../0001.webp?verify=xxx", caption: "[0001]"}, ...]
+      // 图片地址必须带上 ?verify= 签名，只取路径部分会被图床 403。
+      var host = "";
+      var hostMatch =
+          RegExp(r'fast_img_host\s*=\s*\\?"([^"\\]*)\\?"').firstMatch(res.data);
+      if (hostMatch != null) {
+        host = hostMatch.group(1)!;
+      }
+
       var images = <String>[];
-      for (var url in urls) {
-        images.add("https://${url[0]!}");
+      var seen = <String>{};
+      var urlRe = RegExp(r'url\s*:\s*fast_img_host\s*\+\s*\\?"(//[^"\\]+)');
+      for (var m in urlRe.allMatches(res.data)) {
+        var url = "https:$host${m.group(1)!}";
+        if (seen.add(url)) {
+          images.add(url);
+        }
+      }
+
+      // 兜底：页面结构变化时，直接抓所有带签名的图片地址
+      if (images.isEmpty) {
+        var signedRe = RegExp(
+            r'//[\w.\-]+(?:/[\w.\-/\[\]()]+)+\.(?:webp|jpe?g|png|gif)\?verify=[\w\-]+');
+        for (var m in signedRe.allMatches(res.data)) {
+          var url = "https:${m.group(0)!}";
+          if (seen.add(url)) {
+            images.add(url);
+          }
+        }
+      }
+
+      if (images.isEmpty) {
+        LogManager.addLog(
+            LogLevel.error, "Data Analyse", "未能从图集页解析出图片地址");
+        return const Res(null, errorMessage: "未找到图片，站点结构可能已变更");
       }
       return Res(images);
     } catch (e, s) {
@@ -338,6 +476,42 @@ class HtmangaNetwork {
   /// 获取收藏夹
   ///
   /// 返回Map, 值为收藏夹名，键为ID
+  /// 获取当前登录账号的用户名
+  ///
+  /// 网页登录只能拿到 cookie，没有账号密码表单，所以用户名从「我的空間」页面抓：
+  /// 顶部用户栏是 `<div class="top_utab ui"><a href="/users.html">用户名</a>`。
+  Future<Res<String>> getUserName() async {
+    var res = await get("$baseUrl/users.html", cache: false);
+    if (res.error) {
+      return Res(null, errorMessage: res.errorMessage);
+    }
+    try {
+      var document = parse(res.data);
+      String? name;
+      // 页面里有两个 div.top_utab（「提醒」和用户栏），只有用户栏的 a 是
+      // div 的直接子元素，且 href 正好是 /users.html
+      final userHref = RegExp(r"(^|/)users\.html$");
+      for (var a in document.querySelectorAll("div.top_utab > a")) {
+        var href = a.attributes["href"] ?? "";
+        if (!userHref.hasMatch(href)) continue;
+        // a 标签里还有头像 img，text 只会拿到用户名文本
+        var text = a.text.trim();
+        if (text.isNotEmpty) {
+          name = text;
+          break;
+        }
+      }
+      name ??= document.querySelector("div.user_info b")?.text.trim();
+      if (name == null || name.isEmpty) {
+        return const Res.error("未找到用户名");
+      }
+      return Res(name);
+    } catch (e, s) {
+      LogManager.addLog(LogLevel.error, "Data Analyse", "$e\n$s");
+      return Res(null, errorMessage: e.toString());
+    }
+  }
+
   Future<Res<Map<String, String>>> getFolders() async {
     var res = await get(
         "$baseUrl/users-addfav-id-210814.html",

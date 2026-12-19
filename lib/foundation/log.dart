@@ -32,6 +32,13 @@ class LogManager {
       content = "${content.substring(0, maxLogLength)}...";
     }
 
+    // TEMP(perf): 分段计时在 release 包里也要能从 adb logcat 读到。
+    // 只放行 Perf 前缀，其它日志照旧不往控制台打。
+    if (title.startsWith("Perf")) {
+      // ignore: avoid_print
+      print("$title: $content");
+    }
+
     if (kDebugMode) {
       switch (level) {
         case LogLevel.error:

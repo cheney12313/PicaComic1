@@ -161,7 +161,17 @@ class ComicSource {
   Future<void> loadData() async {
     var file = File("${App.dataPath}/comic_source/$key.data");
     if (await file.exists()) {
-      data = Map.from(jsonDecode(await file.readAsString()));
+      try {
+        data = Map.from(jsonDecode(await file.readAsString()));
+      } catch (e) {
+        // 单个源的数据文件损坏（例如写入被强杀打断）不应该让整个
+        // ComicSource.init() 抛异常中断，否则其它源也会读不到数据。
+        log("Failed to load data of $key: $e", "ComicSource", LogLevel.error);
+        try {
+          await file.rename(
+              "${file.path}.bad.${DateTime.now().millisecondsSinceEpoch}");
+        } catch (_) {}
+      }
     }
   }
 
@@ -180,16 +190,27 @@ class ComicSource {
     if (!await file.exists()) {
       await file.create(recursive: true);
     }
-    await file.writeAsString(jsonEncode(data));
+    // 原子写，避免被强杀时留下半截 JSON
+    try {
+      var tmp = File("${file.path}.tmp");
+      await tmp.writeAsString(jsonEncode(data), flush: true);
+      await tmp.rename(file.path);
+    } catch (e) {
+      log("Failed atomic save of $key: $e", "ComicSource", LogLevel.error);
+      await file.writeAsString(jsonEncode(data));
+    }
     _isSaving = false;
   }
 
   Future<bool> reLogin() async {
-    if (data["account"] == null) {
+    // 用 cookie/网页登录的源只存了个标记(没有账号密码)，这里直接跳过，
+    // 否则会拿到非 List 的值或在 login == null 时崩掉
+    final saved = data["account"];
+    final loginFunc = account?.login;
+    if (saved == null || loginFunc == null || saved is! List || saved.length < 2) {
       return false;
     }
-    final List accountData = data["account"];
-    var res = await account!.login!(accountData[0], accountData[1]);
+    var res = await loginFunc(saved[0], saved[1]);
     if (res.error) {
       Log.error("Failed to re-login", res.errorMessage ?? "Error");
     }

@@ -120,6 +120,8 @@ class Appdata {
     "0", //88 jm auto checkin
     "2.0.11", //89 jm app version
     "0", //90 自定义 Material 取色（ARGB int，0 表示未设置）
+    "0", //91 并行导入导出: 0-自动(按备份规模判断), 1-关闭, 2-强制并行
+    "1", //92 导入导出时保持屏幕常亮并持有唤醒锁
   ];
 
   /// 隐式数据, 用于存储一些不需要用户设置的数据, 此数据通常为某些组件的状态, 此设置不应当被同步
@@ -129,6 +131,73 @@ class Appdata {
     "0", // 点击关闭按钮时不显示提示
     webUA, // UA
   ];
+
+  /// 单本漫画的阅读方式覆盖, key 为 "sourceKey@漫画id", value 与 settings[9] 同格式.
+  /// 只对设置过的漫画生效, 其余漫画仍使用全局的 settings[9].
+  Map<String, String> comicReadingMethods = {};
+
+  /// 当前阅读会话生效的阅读方式, 为空表示沿用全局设置
+  String? sessionReadingMethod;
+
+  /// 阅读器里实际生效的阅读方式 (按漫画覆盖优先)
+  String get readingMethod => sessionReadingMethod ?? settings[9];
+
+  static String comicReadingMethodKey(String sourceKey, String id) =>
+      "$sourceKey@$id";
+
+  String? comicReadingMethodOf(String sourceKey, String id) =>
+      comicReadingMethods[comicReadingMethodKey(sourceKey, id)];
+
+  /// 进入阅读器时调用: 有单独设置就用单独的, 否则用全局的
+  void beginReadingSession(String sourceKey, String id) {
+    sessionReadingMethod = comicReadingMethodOf(sourceKey, id);
+  }
+
+  /// [method] 为空表示清除这本漫画的单独设置, 恢复跟随全局
+  void setComicReadingMethod(String sourceKey, String id, String? method) {
+    var key = comicReadingMethodKey(sourceKey, id);
+    if (method == null) {
+      comicReadingMethods.remove(key);
+    } else {
+      comicReadingMethods[key] = method;
+    }
+    sessionReadingMethod = method;
+    saveComicReadingMethods();
+  }
+
+  Future<void> saveComicReadingMethods() async {
+    var s = await SharedPreferences.getInstance();
+    await s.setStringList("comicReadingMethods",
+        comicReadingMethods.entries.map((e) => "${e.key}=${e.value}").toList());
+  }
+
+  void readComicReadingMethods(SharedPreferences s) {
+    comicReadingMethods.clear();
+    for (var item in s.getStringList("comicReadingMethods") ?? <String>[]) {
+      var index = item.lastIndexOf("=");
+      if (index <= 0 || index == item.length - 1) continue;
+      comicReadingMethods[item.substring(0, index)] =
+          item.substring(index + 1);
+    }
+  }
+
+  /// 并行导入导出策略: 0-自动(按备份规模判断), 1-关闭, 2-强制并行.
+  ///
+  /// 目前接在导出的打包阶段: 自动模式只在"小文件 >= 200 个且 >= 100MB"
+  /// 时才开 4 线程, 小备份仍走单线程 (开线程的固定开销比省下的还多)。
+  /// 推出 15GB 实测: 13m19s → 4m39s。
+  int get parallelIoMode {
+    final mode = int.tryParse(settings[91]) ?? 0;
+    return (mode >= 0 && mode <= 2) ? mode : 0;
+  }
+
+  /// 导入导出期间是否要常亮屏幕(并持有唤醒锁)。默认开。
+  bool get ioKeepAwake => settings[92] != "0";
+
+  set ioKeepAwake(bool value) {
+    settings[92] = value ? "1" : "0";
+    writeData();
+  }
 
   void writeImplicitData() async {
     var s = await SharedPreferences.getInstance();
@@ -175,11 +244,25 @@ class Appdata {
     var settingsFile = File("${App.dataPath}/settings");
     List<String> st;
     if (settingsFile.existsSync()) {
-      var json = jsonDecode(await settingsFile.readAsString());
-      if (json is List) {
+      List? json;
+      try {
+        json = jsonDecode(await settingsFile.readAsString()) as List?;
+      } catch (e) {
+        // 文件损坏（常见于上一次写入被强杀/断电打断）时，
+        // 不能直接回落默认值，否则会被 writeData 覆盖成出厂设置。
+        // 先把坏文件留证，再尝试 SharedPreferences 里那份备份。
+        LogManager.addLog(LogLevel.error, "Appdata.readSettings",
+            "settings file corrupted, fallback to SharedPreferences\n$e");
+        try {
+          await settingsFile.rename(
+              "${settingsFile.path}.bad.${DateTime.now().millisecondsSinceEpoch}");
+        } catch (_) {}
+        json = null;
+      }
+      if (json != null) {
         st = List.from(json);
       } else {
-        st = [];
+        st = s.getStringList("settings") ?? [];
       }
     } else {
       st = s.getStringList("settings") ?? [];
@@ -223,7 +306,22 @@ class Appdata {
 
   Future<void> updateSettings([bool syncData = true]) async {
     var settingsFile = File("${App.dataPath}/settings");
-    await settingsFile.writeAsString(jsonEncode(settings));
+    // 原子写：先写临时文件再改名。直接 writeAsString 一旦被强杀打断，
+    // 会留下半截 JSON，下次启动解析失败就会丢掉全部设置。
+    try {
+      var tmp = File("${settingsFile.path}.tmp");
+      await tmp.writeAsString(jsonEncode(settings), flush: true);
+      await tmp.rename(settingsFile.path);
+    } catch (e) {
+      LogManager.addLog(
+          LogLevel.error, "Appdata.updateSettings", "atomic write failed\n$e");
+      await settingsFile.writeAsString(jsonEncode(settings));
+    }
+    // 同时往 SharedPreferences 留一份，供文件损坏时兜底
+    try {
+      var s = await SharedPreferences.getInstance();
+      await s.setStringList("settings", settings);
+    } catch (_) {}
     if (syncData) {
       Webdav.uploadData();
     }
@@ -241,11 +339,11 @@ class Appdata {
   }
 
   Future<void> writeData([bool sync = true]) async {
-    if (sync) {
-      Webdav.uploadData();
-    }
     var s = await SharedPreferences.getInstance();
-    await updateSettings();
+    // 这里必须把 sync 透传给 updateSettings：它自己也有一处 Webdav.uploadData，
+    // 原来写 updateSettings() 用默认值 true，导致 writeData(false) 照样触发整包同步
+    // （导入时的「合并」阶段就被这个坑拖了几分钟）。
+    await updateSettings(sync);
     await s.setStringList("blockingKeyword", blockingKeyword);
     await s.setStringList("firstUse", firstUse);
   }
@@ -264,6 +362,7 @@ class Appdata {
         }
       }
       readImplicitData();
+      readComicReadingMethods(s);
       return firstUse[3] == "1";
     } catch (e) {
       return false;

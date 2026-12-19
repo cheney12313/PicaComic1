@@ -70,7 +70,6 @@ Future<void> init() async {
         onStart,
       );
     }
-    await checkDownloadPath();
     await _checkOldData();
 
     await JsEngine().init();

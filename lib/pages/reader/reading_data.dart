@@ -21,6 +21,12 @@ abstract class ReadingData {
 
   List<int> downloadedEps = [];
 
+  bool _downloadedEpsLoaded = false;
+
+  /// The chapters of the download, read once when the first chapter loads.
+  Future<List<int>> loadDownloadedEps() async =>
+      (await DownloadManager().getComicOrNull(downloadId))!.downloadedEps;
+
   String get favoriteId => id;
 
   FavoriteType get favoriteType;
@@ -30,8 +36,9 @@ abstract class ReadingData {
   }
 
   Future<Res<List<String>>> loadEp(int ep) async {
-    if(downloaded && downloadedEps.isEmpty){
-      downloadedEps = (await DownloadManager().getComicOrNull(downloadId))!.downloadedEps;
+    if (downloaded && !_downloadedEpsLoaded) {
+      downloadedEps = await loadDownloadedEps();
+      _downloadedEpsLoaded = true;
     }
     if (downloaded && checkEpDownloaded(ep)){
       int length;
@@ -67,7 +74,7 @@ abstract class ReadingData {
       var service = PageTranslationService.instance;
       return StreamImageProvider(
           () => service.wrap(loadImage(ep, page, url), pageKey),
-          service.keyFor(pageKey));
+          service.renderKeyFor(pageKey));
     }
     if (downloaded && checkEpDownloaded(ep)){
       return FileImageProvider(downloadId, hasEp ? ep : 0, page);
@@ -75,6 +82,9 @@ abstract class ReadingData {
       return StreamImageProvider(() => loadImage(ep, page, url), buildImageKey(ep, page, url));
     }
   }
+
+  /// 漫画在图片翻译任务里的标识.
+  String get translationComicKey => "$sourceKey@$downloadId";
 
   /// 第 [ep] 章第 [page] 页在图片翻译里的标识.
   String translationKey(int ep, int page) => "$sourceKey@$downloadId@$ep@$page";
@@ -287,13 +297,13 @@ class HtReadingData extends ReadingData {
   @override
   final String id;
 
-  HtReadingData(this.title, this.id,);
+  @override
+  final Map<String, String>? eps;
+
+  HtReadingData(this.title, this.id, {this.eps});
 
   @override
-  Map<String, String>? get eps => null;
-
-  @override
-  bool get hasEp => false;
+  bool get hasEp => eps != null && eps!.isNotEmpty;
 
   @override
   String get sourceKey => "htManga";
@@ -305,8 +315,41 @@ class HtReadingData extends ReadingData {
   String get downloadId => "Ht$id";
 
   @override
+  Future<List<int>> loadDownloadedEps() async {
+    var record = await DownloadManager().getComicOrNull(downloadId);
+    if (hasEp && record is DownloadedHtComic) {
+      return stillDownloadedChapters(record, eps!);
+    }
+    return record!.downloadedEps;
+  }
+
+  /// Whether the download is laid out as this reading expects. A gallery
+  /// downloaded before it was shown as a collection has no chapter folders,
+  /// and is then read online rather than failing.
+  final _layoutMatches = <int, bool>{};
+
+  @override
+  bool checkEpDownloaded(int ep) {
+    if (!super.checkEpDownloaded(ep)) return false;
+    return _layoutMatches[ep] ??= () {
+      try {
+        var dm = DownloadManager();
+        var base = "${dm.path}/${dm.getDirectory(downloadId)}";
+        if (hasEp) return Directory("$base/$ep").existsSync();
+        return Directory(base).listSync().every((e) =>
+            e is! Directory ||
+            int.tryParse(e.uri.pathSegments.where((s) => s.isNotEmpty).last) ==
+                null);
+      } catch (_) {
+        return false;
+      }
+    }();
+  }
+
+  @override
   Future<Res<List<String>>> loadEpNetwork(int ep) {
-    return HtmangaNetwork().getImages(id);
+    var targetId = hasEp ? (eps!.keys.elementAtOrNull(ep - 1) ?? id) : id;
+    return HtmangaNetwork().getImages(targetId);
   }
 
   @override
