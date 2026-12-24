@@ -71,3 +71,6 @@ The image restructuring algorithm used to display jm images is from this project
 [![Readme Card](https://github-readme-stats.vercel.app/api/pin/?username=EhTagTranslation&repo=Database)](https://github.com/EhTagTranslation/Database)
 
 The Chinese translation of the manga tags is from this project.
+
+### 部分功能、改进借鉴
+[![Readme Card](https://github-readme-stats.vercel.app/api/pin/?username=Et3rW&repo=PicaComic)](https://github.com/Et3rW/PicaComic)
