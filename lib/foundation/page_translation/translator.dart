@@ -81,6 +81,27 @@ class TranslatorProvider {
         model: model ?? this.model,
       );
 
+  /// A copy of this provider with a different [id].
+  TranslatorProvider withId(String id) => TranslatorProvider(
+        id: id,
+        name: name,
+        kind: kind,
+        url: url,
+        key: key,
+        model: model,
+      );
+
+  /// Whether this entry and [other] point to the same service (even if created
+  /// separately on another device with a different id).
+  bool sameService(TranslatorProvider other) {
+    if (kind != other.kind) return false;
+    if (kind == TranslatorKind.google) return true;
+    String normUrl(String raw) =>
+        raw.trim().replaceFirst(RegExp(r'/+$'), '').toLowerCase();
+    return normUrl(url) == normUrl(other.url) &&
+        model.trim().toLowerCase() == other.model.trim().toLowerCase();
+  }
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,

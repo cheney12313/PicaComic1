@@ -16,6 +16,9 @@ import 'package:pica_comic/foundation/cache_manager.dart';
 import 'package:pica_comic/foundation/history.dart';
 import 'package:pica_comic/foundation/local_favorites.dart';
 import 'package:pica_comic/foundation/log.dart';
+import 'package:pica_comic/foundation/page_translation/page_translation_service.dart';
+import 'package:pica_comic/foundation/page_translation/translation_backup.dart';
+import 'package:pica_comic/foundation/page_translation/translation_settings.dart';
 import 'package:pica_comic/network/cookie_jar.dart';
 import 'package:pica_comic/network/download.dart';
 import 'package:pica_comic/network/download_model.dart';
@@ -24,11 +27,14 @@ import 'package:pica_comic/tools/file_move_pool.dart';
 import 'package:pica_comic/tools/io_extensions.dart';
 import 'package:pica_comic/tools/keep_screen_on.dart';
 import 'package:pica_comic/tools/translations.dart';
+import 'package:pica_comic/tools/user_data_categories.dart';
 import 'package:pica_comic/tools/zip_stream.dart';
 import 'package:pica_comic/tools/zip_writer.dart';
 import 'package:zip_flutter/zip_flutter.dart';
 
 import '../foundation/app.dart';
+
+export 'package:pica_comic/tools/user_data_categories.dart';
 
 Future<double> getFolderSize(Directory path) async {
   double total = 0;
@@ -331,11 +337,26 @@ int _exportThreads(int fileCount) {
 ///
 /// [ioMode]: 0-自动, 1-只用单线程, 2-强制并行. 自动模式下备份太小就不折腾,
 /// 开线程的固定开销比省下来的那几秒还多.
-Future<Object?> _exportData(String path, String appdataString,
-    String? downloadPath, String outPath, int ioMode) async {
+Future<Object?> _exportData(
+  String path,
+  String? appdataString,
+  String? downloadPath,
+  String outPath,
+  int ioMode,
+  List<String>? categoryNames,
+  List<String> extraFiles,
+) async {
   final wall = Stopwatch()..start();
   final sw = Stopwatch();
   final items = <_ExportEntry>[];
+  final written = <UserDataCategory>{};
+  final selected = categoryNames == null
+      ? null
+      : {
+          for (final name in categoryNames)
+            if (UserDataCategory.fromName(name) case final c?) c,
+        };
+  bool wants(UserDataCategory c) => selected == null || selected.contains(c);
   var walkMicros = 0;
   var packMicros = 0;
   String? error;
@@ -353,36 +374,81 @@ Future<Object?> _exportData(String path, String appdataString,
   // ---- 1. 先只遍历文件系统, 不写包 ----
   // 原来的做法是边遍历边 addFile。必须先收集再写, 才能按大小决定谁进线程池、
   // 谁单独串行 —— 大文件在 native 侧是整段持锁的, 混进去会把并行变成串行。
+  File? manifestFile;
   try {
-    var filePath = "$path${pathSep}appdata";
-    var file = File(filePath);
-    if (file.existsSync()) {
-      file.deleteSync();
-    }
-    file.createSync();
-    file.writeAsStringSync(appdataString);
-    collect(file.uri.pathSegments.last, file);
-    var localFavorite = File("$path${pathSep}local_favorite.db");
-    var history = File("$path${pathSep}history.db");
-    if (!localFavorite.existsSync()) {
-      localFavorite.createSync();
-    }
-    if (!history.existsSync()) {
-      history.createSync();
-    }
-    collect(localFavorite.name, localFavorite);
-    collect(history.name, history);
-    collect('cookies.db', File("$path/cookies.db"));
-    sw.start();
-    await for (var entry in Directory("$path/comic_source").list()) {
-      if (entry is File) {
-        collect('comic_source/${entry.name}', entry);
+    if (appdataString != null &&
+        (wants(UserDataCategory.settings) ||
+            wants(UserDataCategory.syncConfig))) {
+      var filePath = "$path${pathSep}appdata";
+      var file = File(filePath);
+      if (file.existsSync()) {
+        file.deleteSync();
+      }
+      file.createSync();
+      file.writeAsStringSync(appdataString);
+      collect(file.uri.pathSegments.last, file);
+      if (wants(UserDataCategory.settings)) {
+        written.add(UserDataCategory.settings);
+      }
+      if (wants(UserDataCategory.syncConfig)) {
+        written.add(UserDataCategory.syncConfig);
       }
     }
-    walkMicros += sw.elapsedMicroseconds;
-    sw.stop();
-    sw.reset();
-    if (downloadPath != null) {
+    if (wants(UserDataCategory.localFavorites)) {
+      var localFavorite = File("$path${pathSep}local_favorite.db");
+      if (!localFavorite.existsSync()) {
+        localFavorite.createSync();
+      }
+      collect(localFavorite.name, localFavorite);
+      written.add(UserDataCategory.localFavorites);
+    }
+    if (wants(UserDataCategory.history)) {
+      var history = File("$path${pathSep}history.db");
+      if (!history.existsSync()) {
+        history.createSync();
+      }
+      collect(history.name, history);
+      written.add(UserDataCategory.history);
+    }
+    if (wants(UserDataCategory.accounts)) {
+      final cookies = File("$path/cookies.db");
+      if (cookies.existsSync() || selected == null) {
+        collect('cookies.db', cookies);
+        written.add(UserDataCategory.accounts);
+      }
+    }
+    for (final extra in extraFiles) {
+      final f = File(extra);
+      if (!f.existsSync()) continue;
+      final name = f.name;
+      collect(name, f);
+      if (name == TranslationBackup.settingsFile) {
+        if (wants(UserDataCategory.translationSettings)) {
+          written.add(UserDataCategory.translationSettings);
+        }
+        if (wants(UserDataCategory.translationKeys)) {
+          written.add(UserDataCategory.translationKeys);
+        }
+      } else if (name == TranslationBackup.pagesFile) {
+        written.add(UserDataCategory.translatedPages);
+      }
+    }
+    if (wants(UserDataCategory.comicSources)) {
+      sw.start();
+      final csDir = Directory("$path/comic_source");
+      if (csDir.existsSync()) {
+        await for (var entry in csDir.list()) {
+          if (entry is File) {
+            collect('comic_source/${entry.name}', entry);
+          }
+        }
+        written.add(UserDataCategory.comicSources);
+      }
+      walkMicros += sw.elapsedMicroseconds;
+      sw.stop();
+      sw.reset();
+    }
+    if (downloadPath != null && wants(UserDataCategory.downloads)) {
       downloadPath = downloadPath.replaceAll('\\', '/');
       if (downloadPath.endsWith('/')) {
         downloadPath = downloadPath.substring(0, downloadPath.length - 1);
@@ -392,6 +458,7 @@ Future<Object?> _exportData(String path, String appdataString,
       // 那样会生成 xxx/... 的路径, 导入时会被整体塞进 download/ 多套一层.
       final base = downloadPath;
       final out = outPath.replaceAll('\\', '/');
+      var addedDownload = false;
       void walk(String path) {
         sw.start();
         final entries = Directory(path).listSync();
@@ -415,12 +482,19 @@ Future<Object?> _exportData(String path, String appdataString,
               continue;
             }
             collect('download/$relative', entry as File);
+            addedDownload = true;
           }
         }
       }
 
       walk(downloadPath);
+      if (addedDownload) {
+        written.add(UserDataCategory.downloads);
+      }
     }
+    manifestFile = File("$outPath.manifest.json");
+    manifestFile.writeAsStringSync(jsonEncode(encodeUserDataManifest(written)));
+    collect(userDataManifestFile, manifestFile);
   } catch (e) {
     error = e.toString();
   }
@@ -492,6 +566,11 @@ Future<Object?> _exportData(String path, String appdataString,
     sw.stop();
     sw.reset();
     wall.stop();
+    try {
+      if (manifestFile != null && manifestFile.existsSync()) {
+        manifestFile.deleteSync();
+      }
+    } catch (_) {}
   }
   if (error != null) {
     return error;
@@ -528,15 +607,73 @@ Future<Object?> _exportData(String path, String appdataString,
   };
 }
 
-Future<String> exportDataToFile(bool includeDownload, String outPath) async {
+Future<String> exportDataToFile(
+  bool includeDownload,
+  String outPath, {
+  Set<UserDataCategory>? categories,
+}) async {
   var path = App.dataPath;
+  final extraFiles = <String>[];
+  final tempDir = Directory('${App.cachePath}/export_tmp_${DateTime.now().microsecondsSinceEpoch}');
   try {
-    var appdataString = const JsonEncoder().convert(appdata.toJson());
-    var downloadPath = includeDownload ? DownloadManager().path : null;
+    final effective = categories ??
+        {
+          for (final c in UserDataCategory.values)
+            if (c != UserDataCategory.downloads || includeDownload) c,
+        };
+    final includeSync = effective.contains(UserDataCategory.syncConfig);
+    final includeSettings = effective.contains(UserDataCategory.settings);
+    String? appdataString;
+    if (includeSettings || includeSync) {
+      final map = appdata.toJson();
+      final settings = List<dynamic>.from(map['settings'] as List);
+      if (!includeSync) {
+        // Keep WebDAV URL/user/password strictly on this device.
+        if (settings.length > 45) settings[45] = '';
+      }
+      map['settings'] = settings;
+      appdataString = const JsonEncoder().convert(map);
+    }
+    if (effective.contains(UserDataCategory.translationSettings) ||
+        effective.contains(UserDataCategory.translationKeys) ||
+        effective.contains(UserDataCategory.translatedPages)) {
+      tempDir.createSync(recursive: true);
+      extraFiles.addAll(
+        TranslationBackup.write(
+          tempDir,
+          settings: TranslationSettings.instance,
+          store: PageTranslationService.instance.store,
+          includeSettings:
+              effective.contains(UserDataCategory.translationSettings),
+          keys: effective.contains(UserDataCategory.translationKeys),
+          pages: effective.contains(UserDataCategory.translatedPages),
+        ),
+      );
+    }
+    final downloadPath = (effective.contains(UserDataCategory.downloads) &&
+            DownloadManager().unavailablePath == null)
+        ? DownloadManager().path
+        : null;
+    final categoryNames = [for (final c in effective) c.name];
     var res = await compute<List<Object?>, Object?>(
-        (message) => _exportData(message[0] as String, message[1] as String,
-            message[2] as String?, message[3] as String, message[4] as int),
-        [path, appdataString, downloadPath, outPath, appdata.parallelIoMode]);
+        (message) => _exportData(
+              message[0] as String,
+              message[1] as String?,
+              message[2] as String?,
+              message[3] as String,
+              message[4] as int,
+              (message[5] as List?)?.cast<String>(),
+              (message[6] as List).cast<String>(),
+            ),
+        [
+          path,
+          appdataString,
+          downloadPath,
+          outPath,
+          appdata.parallelIoMode,
+          categoryNames,
+          extraFiles,
+        ]);
 
     if (res is String) {
       throw Exception(res);
@@ -548,6 +685,8 @@ Future<String> exportDataToFile(bool includeDownload, String outPath) async {
   } catch (e, s) {
     LogManager.addLog(LogLevel.error, "IO", "$e\n$s");
     rethrow;
+  } finally {
+    await tempDir.deleteIgnoreError(recursive: true);
   }
   return outPath;
 }
@@ -556,10 +695,17 @@ Future<String> exportDataToFile(bool includeDownload, String outPath) async {
 ///
 /// 以前固定叫 `userdata.picadata`, 下载目录里攒几份之后完全分不清哪份是哪天、
 /// 含不含下载内容。
-String exportFileName(bool includeDownload) {
+String exportFileName(bool includeDownload, {Set<UserDataCategory>? categories}) {
   final now = DateTime.now();
   String two(int v) => v.toString().padLeft(2, "0");
-  final kind = includeDownload ? "全部数据" : "用户数据";
+  final hasDownloads =
+      categories?.contains(UserDataCategory.downloads) ?? includeDownload;
+  final kind = hasDownloads
+      ? "全部数据"
+      : (categories != null &&
+              categories.length != UserDataCategory.defaultExportCategories.length)
+          ? "自选数据"
+          : "用户数据";
   return "PicaComic_${kind}_${now.year}-${two(now.month)}-${two(now.day)}"
       ".picadata";
 }
@@ -593,7 +739,10 @@ void _cleanupStaleExports(String keep) {
   }
 }
 
-Future<bool> runExportData(bool includeDownload) async {
+Future<bool> runExportData(
+  bool includeDownload, {
+  Set<UserDataCategory>? categories,
+}) async {
   final awake = appdata.ioKeepAwake;
   if (awake) {
     beginIoKeepAwake();
@@ -604,7 +753,7 @@ Future<bool> runExportData(bool includeDownload) async {
   var ok = false;
   var canceled = false;
   try {
-    final fileName = exportFileName(includeDownload);
+    final fileName = exportFileName(includeDownload, categories: categories);
     _cleanupStaleExports(fileName);
     var outPath = '${App.cachePath}/$fileName';
     if (App.isDesktop) {
@@ -620,7 +769,7 @@ Future<bool> runExportData(bool includeDownload) async {
     if (await File(outPath).exists()) {
       await File(outPath).delete();
     }
-    await exportDataToFile(includeDownload, outPath);
+    await exportDataToFile(includeDownload, outPath, categories: categories);
 
     var dialog = showLoadingDialog(
       App.globalContext!,
@@ -707,8 +856,12 @@ enum ImportStage {
 /// 导致加载对话框永远关不掉，看起来就是"导入时卡死/闪退"。
 /// 现在所有步骤都做了防护：坏文件、旧版本备份、损坏的子数据库
 /// 最多只是返回 false，不会让 App 卡在不可取消的弹窗里。
-Future<bool> importData([String? filePath,
-    void Function(ImportProgress progress)? onProgress]) async {
+Future<bool> importData([
+  String? filePath,
+  void Function(ImportProgress progress)? onProgress,
+  Set<UserDataCategory>? categories,
+  bool excludeSyncConfig = false,
+]) async {
   final awake = appdata.ioKeepAwake;
   if (awake) {
     beginIoKeepAwake();
@@ -740,10 +893,15 @@ Future<bool> importData([String? filePath,
       title: "正在导入用户数据".tl, content: "准备中".tl);
   var ok = false;
   try {
-    ok = await _importData(filePath, (progress) {
-      onProgress?.call(progress);
-      notifyProgress(progress);
-    });
+    ok = await _importData(
+      filePath,
+      (progress) {
+        onProgress?.call(progress);
+        notifyProgress(progress);
+      },
+      categories,
+      excludeSyncConfig,
+    );
   } catch (e, s) {
     // 调用方（设置页 / WebDAV 同步）以前各自兜底，这里统一收口，
     // 至少保证结果通知一定会发出去。
@@ -763,8 +921,12 @@ Future<bool> importData([String? filePath,
   return ok;
 }
 
-Future<bool> _importData([String? filePath,
-    void Function(ImportProgress progress)? onProgress]) async {
+Future<bool> _importData([
+  String? filePath,
+  void Function(ImportProgress progress)? onProgress,
+  Set<UserDataCategory>? categories,
+  bool excludeSyncConfig = false,
+]) async {
   final enableCheck = filePath != null;
   final path = (await getApplicationSupportDirectory()).path;
   var pickedCopy = false;
@@ -799,8 +961,14 @@ Future<bool> _importData([String? filePath,
   final pickedPath = filePath;
 
   try {
-    return await _importFromFile(pickedPath, path,
-        enableCheck: enableCheck, onProgress: onProgress);
+    return await _importFromFile(
+      pickedPath,
+      path,
+      enableCheck: enableCheck,
+      onProgress: onProgress,
+      categories: categories,
+      excludeSyncConfig: excludeSyncConfig,
+    );
   } finally {
     // 缓存副本是我们自己复制进来的，导入一结束就删：
     // GB 级的备份留在 cache 里会把用户的存储吃光。
@@ -818,7 +986,9 @@ Future<bool> _importData([String? filePath,
 Future<bool> _importFromFile(
     String filePath, String path,
     {required bool enableCheck,
-    void Function(ImportProgress progress)? onProgress}) async {
+    void Function(ImportProgress progress)? onProgress,
+    Set<UserDataCategory>? categories,
+    bool excludeSyncConfig = false}) async {
   // 2. 基本校验：存在、非空、且真的是 zip（.picadata 就是 zip）
   try {
     final file = File(filePath);
@@ -887,6 +1057,7 @@ Future<bool> _importFromFile(
       appdata.settings[46],
       enableCheck ? "1" : "0",
       appdata.parallelIoMode.toString(),
+      categories == null ? "" : categories.map((c) => c.name).join(','),
     ], onProgress: onProgress);
     perf.add("导入任务 ${perfLap()}ms");
   } catch (e, s) {
@@ -909,40 +1080,48 @@ Future<bool> _importFromFile(
 
   // 4. 解析并校验 appdata
   onProgress?.call(const ImportProgress(ImportStage.merging, 0, 4));
-  Map<String, dynamic> json;
-  try {
-    final decoded = const JsonDecoder().convert(data);
-    if (decoded is! Map<String, dynamic>) {
-      LogManager.addLog(LogLevel.error, "importData", "appdata is not a map");
+  final wantsAppdata = categories == null ||
+      categories.contains(UserDataCategory.settings) ||
+      categories.contains(UserDataCategory.syncConfig);
+  Map<String, dynamic> json = const {};
+  if (wantsAppdata && data != "{}") {
+    try {
+      final decoded = const JsonDecoder().convert(data);
+      if (decoded is! Map<String, dynamic>) {
+        LogManager.addLog(LogLevel.error, "importData", "appdata is not a map");
+        return false;
+      }
+      if (decoded["settings"] is! List) {
+        LogManager.addLog(
+            LogLevel.error, "importData", "appdata has no settings");
+        return false;
+      }
+      json = decoded;
+    } catch (e, s) {
+      LogManager.addLog(
+          LogLevel.error, "importData", "failed to decode appdata: $e\n$s");
       return false;
     }
-    if (decoded["settings"] is! List) {
-      LogManager.addLog(LogLevel.error, "importData", "appdata has no settings");
-      return false;
-    }
-    json = decoded;
-  } catch (e, s) {
-    LogManager.addLog(
-        LogLevel.error, "importData", "failed to decode appdata: $e\n$s");
-    return false;
   }
   perf.add("json解析 ${perfLap()}ms");
 
-  try {
-    final settings = json["settings"] as List;
-    final rawVersion = settings.elementAtOrNull(46);
-    final fileVersion = int.tryParse("$rawVersion") ?? 1;
-    final appVersion = int.tryParse(appdata.settings[46]) ?? 0;
-    if (enableCheck && fileVersion <= appVersion) {
-      LogManager.addLog(
-          LogLevel.info,
-          "Appdata",
-          "The data file version is $fileVersion, while the app data version is "
-              "$appVersion\nStop importing data");
-      return false;
+  if (json["settings"] is List) {
+    try {
+      final settings = json["settings"] as List;
+      final rawVersion = settings.elementAtOrNull(46);
+      final fileVersion = int.tryParse("$rawVersion") ?? 1;
+      final appVersion = int.tryParse(appdata.settings[46]) ?? 0;
+      if (enableCheck && fileVersion <= appVersion) {
+        LogManager.addLog(
+            LogLevel.info,
+            "Appdata",
+            "The data file version is $fileVersion, while the app data version is "
+                "$appVersion\nStop importing data");
+        return false;
+      }
+    } catch (e) {
+      // 版本号解析失败时按最新版本处理，继续导入
     }
-  } catch (e) {
-    // 版本号解析失败时按最新版本处理，继续导入
   }
 
   // 5. 合并：先写 appdata，再合并历史与本地收藏
@@ -952,10 +1131,33 @@ Future<bool> _importFromFile(
   // 而一次同步会先把整包导出（GB 级要几分钟）再上传，导入时被触发是灾难。
   final webdavWasMuted = Webdav.muted;
   Webdav.muted = true;
+  final keepLocalSyncConfig = excludeSyncConfig ||
+      (categories != null && !categories.contains(UserDataCategory.syncConfig));
+  final savedSyncConfig = appdata.settings[45];
+  final savedSyncVersion = appdata.settings[46];
   try {
     bool dataReadRes;
     try {
-      dataReadRes = appdata.readDataFromJson(json);
+      if (json.containsKey("settings") &&
+          (categories == null ||
+              categories.contains(UserDataCategory.settings))) {
+        dataReadRes = appdata.readDataFromJson(json);
+      } else {
+        dataReadRes = true;
+      }
+      if (keepLocalSyncConfig) {
+        appdata.settings[45] = savedSyncConfig;
+        appdata.settings[46] = savedSyncVersion;
+        await appdata.updateSettings(false);
+      } else if (categories != null &&
+          !categories.contains(UserDataCategory.settings) &&
+          categories.contains(UserDataCategory.syncConfig)) {
+        final s = json["settings"] as List;
+        if (s.length > 45 && s[45] is String) {
+          appdata.settings[45] = s[45] as String;
+          await appdata.updateSettings(false);
+        }
+      }
     } catch (e, s) {
       LogManager.addLog(
           LogLevel.error, "Appdata", "readDataFromJson failed: $e\n$s");
@@ -970,20 +1172,47 @@ Future<bool> _importFromFile(
     onProgress?.call(const ImportProgress(ImportStage.merging, 2, 4));
 
     // 这些子库可能来自旧版本，失败不影响导入结果
-    try {
-      await LocalFavoritesManager().readData();
-      LocalFavoritesManager().updateUI();
-    } catch (e, s) {
-      LogManager.addLog(LogLevel.error, "importData",
-          "failed to read local favorites: $e\n$s");
+    if (categories == null ||
+        categories.contains(UserDataCategory.localFavorites)) {
+      try {
+        await LocalFavoritesManager().readData();
+        LocalFavoritesManager().updateUI();
+      } catch (e, s) {
+        LogManager.addLog(LogLevel.error, "importData",
+            "failed to read local favorites: $e\n$s");
+      }
     }
     final tFav = perfLap();
     onProgress?.call(const ImportProgress(ImportStage.merging, 3, 4));
+    if (categories == null || categories.contains(UserDataCategory.history)) {
+      try {
+        await HistoryManager().tryUpdateDb();
+      } catch (e, s) {
+        LogManager.addLog(
+            LogLevel.error, "importData", "failed to read history: $e\n$s");
+      }
+    }
     try {
-      await HistoryManager().tryUpdateDb();
+      TranslationBackup.read(
+        Directory(path),
+        settings: TranslationSettings.instance,
+        store: PageTranslationService.instance.store,
+        importSettings: categories == null ||
+            categories.contains(UserDataCategory.translationSettings),
+        importKeys: categories == null ||
+            categories.contains(UserDataCategory.translationKeys),
+        importPages: categories == null ||
+            categories.contains(UserDataCategory.translatedPages),
+      );
+      for (final f in [
+        File("$path/${TranslationBackup.settingsFile}"),
+        File("$path/${TranslationBackup.pagesFile}"),
+      ]) {
+        if (f.existsSync()) f.deleteSync();
+      }
     } catch (e, s) {
-      LogManager.addLog(
-          LogLevel.error, "importData", "failed to read history: $e\n$s");
+      LogManager.addLog(LogLevel.error, "importData",
+          "failed to import translation backup: $e\n$s");
     }
     final tHistory = perfLap();
     onProgress?.call(const ImportProgress(ImportStage.merging, 4, 4));
@@ -1216,6 +1445,15 @@ Future<String> _importDataTask(List<String> args,
   final currentVersion = args[4];
   final enableCheck = args[5] == "1";
   final ioMode = int.tryParse(args[6]) ?? 0;
+  final rawCats = args.length > 7 ? args[7] : "";
+  final selectedCats = rawCats.isEmpty
+      ? null
+      : {
+          for (final name in rawCats.split(','))
+            if (UserDataCategory.fromName(name) case final c?) c,
+        };
+  bool wants(UserDataCategory c) =>
+      selectedCats == null || selectedCats.contains(c);
 
   final temp = Directory(tempDir);
   if (temp.existsSync()) {
@@ -1229,20 +1467,26 @@ Future<String> _importDataTask(List<String> args,
   onStats?.call(extractStats.toJson());
 
   final appdataFile = File("$tempDir/appdata");
-  if (!appdataFile.existsSync()) {
+  var jsonString = "";
+  if (appdataFile.existsSync()) {
+    jsonString = appdataFile.readAsStringSync();
+    final decoded = const JsonDecoder().convert(jsonString);
+    if (decoded is! Map<String, dynamic> || decoded["settings"] is! List) {
+      throw Exception("Invalid backup: appdata format error");
+    }
+    final settings = decoded["settings"] as List;
+    final rawVersion = settings.elementAtOrNull(46);
+    final fileVersion = int.tryParse("$rawVersion") ?? 1;
+    final appVersion = int.tryParse(currentVersion) ?? 0;
+    if (enableCheck && fileVersion <= appVersion) {
+      return "";
+    }
+  } else if (selectedCats == null ||
+      wants(UserDataCategory.settings) ||
+      wants(UserDataCategory.syncConfig)) {
     throw Exception("Invalid backup: appdata not found");
-  }
-  final jsonString = appdataFile.readAsStringSync();
-  final decoded = const JsonDecoder().convert(jsonString);
-  if (decoded is! Map<String, dynamic> || decoded["settings"] is! List) {
-    throw Exception("Invalid backup: appdata format error");
-  }
-  final settings = decoded["settings"] as List;
-  final rawVersion = settings.elementAtOrNull(46);
-  final fileVersion = int.tryParse("$rawVersion") ?? 1;
-  final appVersion = int.tryParse(currentVersion) ?? 0;
-  if (enableCheck && fileVersion <= appVersion) {
-    return "";
+  } else {
+    jsonString = "{}";
   }
 
   // 后面几步是纯文件操作，也报一下，免得解压完 100% 卡住不动
@@ -1262,34 +1506,51 @@ Future<String> _importDataTask(List<String> args,
   final tNormalize = applySw.elapsedMilliseconds;
 
   onProgress?.call(ImportStage.applying, 1, 4);
-  final localFavorite = File("$tempDir/localFavorite");
-  if (localFavorite.existsSync()) {
-    localFavorite.copySync("$path/localFavorite");
-  } else {
-    final legacyFavorite = File("$tempDir/local_favorite.db");
-    if (legacyFavorite.existsSync()) {
-      legacyFavorite.copySync("$path/local_favorite_temp.db");
+  if (wants(UserDataCategory.localFavorites)) {
+    final localFavorite = File("$tempDir/localFavorite");
+    if (localFavorite.existsSync()) {
+      localFavorite.copySync("$path/localFavorite");
+    } else {
+      final legacyFavorite = File("$tempDir/local_favorite.db");
+      if (legacyFavorite.existsSync()) {
+        legacyFavorite.copySync("$path/local_favorite_temp.db");
+      }
     }
   }
 
   onProgress?.call(ImportStage.applying, 2, 4);
-  final history = File("$tempDir/history.db");
-  if (history.existsSync()) {
-    history.copySync("$path/history_temp.db");
-  }
-
-  final comicSource = Directory("$tempDir/comic_source");
-  if (comicSource.existsSync()) {
-    final current = Directory("$path/comic_source");
-    if (current.existsSync()) {
-      current.deleteSync(recursive: true);
+  if (wants(UserDataCategory.history)) {
+    final history = File("$tempDir/history.db");
+    if (history.existsSync()) {
+      history.copySync("$path/history_temp.db");
     }
-    comicSource.renameSync("$path/comic_source");
   }
 
-  final cookies = File("$tempDir/cookies.db");
-  if (cookies.existsSync()) {
-    cookies.copySync("$path/cookies.db");
+  if (wants(UserDataCategory.comicSources)) {
+    final comicSource = Directory("$tempDir/comic_source");
+    if (comicSource.existsSync()) {
+      final current = Directory("$path/comic_source");
+      if (current.existsSync()) {
+        current.deleteSync(recursive: true);
+      }
+      comicSource.renameSync("$path/comic_source");
+    }
+  }
+
+  if (wants(UserDataCategory.accounts)) {
+    final cookies = File("$tempDir/cookies.db");
+    if (cookies.existsSync()) {
+      cookies.copySync("$path/cookies.db");
+    }
+  }
+  for (final name in [
+    TranslationBackup.settingsFile,
+    TranslationBackup.pagesFile,
+  ]) {
+    final backupFile = File("$tempDir/$name");
+    if (backupFile.existsSync()) {
+      backupFile.copySync("$path/$name");
+    }
   }
   final tDbs = applySw.elapsedMilliseconds - tNormalize;
 
@@ -1299,7 +1560,7 @@ Future<String> _importDataTask(List<String> args,
   var renameMs = 0;
   DirCopyStats? copyStats;
   final downloadData = Directory("$tempDir/download");
-  if (downloadData.existsSync()) {
+  if (wants(UserDataCategory.downloads) && downloadData.existsSync()) {
     // 路径里可能带尾部斜杠，rename 的目标必须是干净的路径
     final targetPath = _stripTrailingSep(downloadPath);
     final target = Directory(targetPath);

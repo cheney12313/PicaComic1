@@ -189,6 +189,8 @@ class HistoryManager {
 
   Map<String, bool>? _cachedHistory;
 
+  bool get isInitialized => _cachedHistory != null;
+
   Future<void> tryUpdateDb() async {
     var file = File("${App.dataPath}/history_temp.db");
     if (!file.existsSync()) {

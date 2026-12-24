@@ -21,6 +21,7 @@ import 'package:pica_comic/network/base_comic.dart';
 import 'package:pica_comic/network/download.dart';
 import 'package:pica_comic/network/res.dart';
 import 'package:pica_comic/pages/favorites/local_favorites.dart';
+import 'package:pica_comic/pages/favorites/local_favorites_marks.dart';
 import 'package:pica_comic/pages/reader/comic_reading_page.dart';
 import 'package:pica_comic/pages/search_result_page.dart';
 import 'package:pica_comic/tools/tags_translation.dart';
@@ -599,8 +600,12 @@ class ComicPageLogic<T extends Object> extends StateController {
   int colorIndex = 0;
   bool? favoriteOnPlatform;
 
-  void get(Future<Res<T>> Function() loadData,
-      Future<bool> Function(T) loadFavorite, String Function() getId) async {
+  void get(
+    Future<Res<T>> Function() loadData,
+    Future<bool> Function(T) loadFavorite,
+    String Function() getId, {
+    VoidCallback? onDataLoaded,
+  }) async {
     var [res, _] = await Future.wait(
         [loadData(), Future.delayed(const Duration(milliseconds: 300))]);
     if (res.error) {
@@ -611,6 +616,7 @@ class ComicPageLogic<T extends Object> extends StateController {
       }
     } else {
       data = res.data;
+      onDataLoaded?.call();
       favorite = await loadFavorite(res.data);
     }
     loading = false;
@@ -672,6 +678,13 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
   void tapOnTag(String tag, String key);
 
   void read(History? history);
+
+  /// Labels of the buttons that call [read]; a video says play instead.
+  String get readLabel => "阅读".tl;
+
+  String get continueLabel => "继续阅读".tl;
+
+  String get restartLabel => "从头开始".tl;
 
   void download();
 
@@ -749,6 +762,14 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
 
   FavoriteItem toLocalFavoriteItem();
 
+  void _refreshMarkInfoIfMarked() {
+    try {
+      if (LocalFavoritesManager().isInitialized) {
+        LocalFavoritesManager().refreshMarkInfoIfMarked(toLocalFavoriteItem());
+      }
+    } catch (_) {}
+  }
+
   bool? get favoriteOnPlatformInitial => null;
 
   String get downloadedId;
@@ -791,7 +812,12 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
             _logic.width = constraints.maxWidth;
             _logic.height = constraints.maxHeight;
             if (logic.loading) {
-              logic.get(loadData, loadFavorite, () => id);
+              logic.get(
+                loadData,
+                loadFavorite,
+                () => id,
+                onDataLoaded: _refreshMarkInfoIfMarked,
+              );
               return buildLoading(context);
             } else if (logic.message != null) {
               return NetworkError(
@@ -1029,9 +1055,6 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
       );
     }
 
-    if (headers["host"] == null && headers["Host"] == null) {
-      headers["host"] = Uri.parse(cover!).host;
-    }
     ImageProvider image = StreamImageProvider(
         () => ImageManager().getCustomThumbnail(cover!, sourceKey), cover!);
     return GestureDetector(
@@ -1051,12 +1074,8 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
           ),
         ),
       ),
-      onTap: () {
-        // 先收起状态栏再推页面：两个动画并行跑，进页面时状态栏已经在上收了，
-        // 不会出现"页面出来了状态栏还在往下滑"的迟滞感。
-        prepareImageViewerStatusBar();
-        App.globalTo(() => ShowImagePageWithHero(cover!, "image$tag"));
-      },
+      onTap: () =>
+          App.globalTo(() => ShowImagePageWithHero(cover!, "image$tag")),
     );
   }
 
@@ -1228,10 +1247,10 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
             children: [
               if (logic.history != null && width >= 500)
                 buildItem(
-                    "继续阅读".tl, Icons.menu_book, () => read(logic.history)),
+                    continueLabel, Icons.menu_book, () => read(logic.history)),
               if (width >= 500 || (width < 500 && logic.history != null))
                 buildItem(
-                    "从头开始".tl, Icons.not_started_outlined, () => read(null)),
+                    restartLabel, Icons.not_started_outlined, () => read(null)),
               buildItem("分享".tl, Icons.share, () {
                 var text = title!;
                 if (url != null) {
@@ -1252,6 +1271,19 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
                   showToast(message: "已收藏".tl);
                 }
               }),
+              ValueListenableBuilder<int>(
+                valueListenable: LocalFavoritesManager().marksVersion,
+                builder: (context, _, __) {
+                  final item = toLocalFavoriteItem();
+                  final marked =
+                      !LocalFavoritesManager().getMarks(item).isEmpty;
+                  return buildItem(
+                    "标记".tl,
+                    marked ? Icons.label : Icons.label_outline,
+                    () => showComicMarksDialog(item),
+                  );
+                },
+              ),
               if (width >= 500) buildItem("下载".tl, Icons.download, download),
               if (onLike != null)
                 buildItem(likeCount ?? "喜欢".tl,
@@ -1330,7 +1362,7 @@ abstract class BaseComicPage<T extends Object> extends StatelessWidget {
                   Expanded(
                     child: FilledButton.tonal(
                       onPressed: () => read(_logic.history),
-                      child: Text("阅读".tl),
+                      child: Text(readLabel),
                     ),
                   ),
                 ],

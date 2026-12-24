@@ -84,6 +84,9 @@ Future<void> init() async {
       HistoryManager().init(),
       AppTranslation.init(),
     ]);
+    Future<void>.delayed(Duration.zero, () {
+      LocalFavoritesManager().backfillMarkedComicsInfo(save: false);
+    });
     CacheManager().setLimitSize(appdata.appSettings.cacheLimit);
   } catch (e, s) {
     LogManager.addLog(

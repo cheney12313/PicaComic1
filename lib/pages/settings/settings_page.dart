@@ -708,15 +708,37 @@ class _SettingsPageState extends State<SettingsPage> implements PopEntry{
           "V$appVersion",
           style: TextStyle(fontSize: 16),
         ),
-        Text("Pica Comic是一个完全免费的漫画阅读APP".tl),
-        Text("仅用于学习交流".tl),
+        Text.rich(
+          TextSpan(
+            children: [
+              TextSpan(text: "基于 ".tl),
+              WidgetSpan(
+                alignment: PlaceholderAlignment.middle,
+                child: InkWell(
+                  onTap: () => launchUrlString(
+                    "https://github.com/Pacalini/PicaComic",
+                    mode: LaunchMode.externalApplication,
+                  ),
+                  child: Text(
+                    "Pacalini",
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.primary,
+                      decoration: TextDecoration.underline,
+                    ),
+                  ),
+                ),
+              ),
+              TextSpan(text: " 修改".tl),
+            ],
+          ),
+        ),
         const SizedBox(
           height: 16,
         ),
         ListTile(
           leading: const Icon(Icons.code),
           title: Text("项目地址".tl),
-          onTap: () => launchUrlString("https://github.com/Pacalini/PicaComic",
+          onTap: () => launchUrlString("https://github.com/cheney12313/PicaComic1",
               mode: LaunchMode.externalApplication),
           trailing: const Icon(Icons.open_in_new),
         ),
@@ -724,9 +746,42 @@ class _SettingsPageState extends State<SettingsPage> implements PopEntry{
           leading: const Icon(Icons.comment_outlined),
           title: Text("问题反馈 (Github)".tl),
           onTap: () => launchUrlString(
-              "https://github.com/Pacalini/PicaComic/issues",
+              "https://github.com/cheney12313/PicaComic1/issues",
               mode: LaunchMode.externalApplication),
           trailing: const Icon(Icons.open_in_new),
+        ),
+        const SizedBox(height: 16),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Text.rich(
+            TextSpan(
+              style: TextStyle(
+                fontSize: 12,
+                color: Theme.of(context).colorScheme.outline,
+              ),
+              children: [
+                TextSpan(text: "部分改进基于 ".tl),
+                WidgetSpan(
+                  alignment: PlaceholderAlignment.middle,
+                  child: InkWell(
+                    onTap: () => launchUrlString(
+                      "https://github.com/Et3rW/PicaComic",
+                      mode: LaunchMode.externalApplication,
+                    ),
+                    child: Text(
+                      "Et3rW/PicaComic",
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(context).colorScheme.primary,
+                        decoration: TextDecoration.underline,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            textAlign: TextAlign.center,
+          ),
         ),
         // ListTile(
         //   leading: const Icon(Icons.email),

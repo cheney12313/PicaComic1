@@ -90,8 +90,11 @@ class Webdav {
       // TEMP(perf): 同步会先整包导出再上传，导入过程中被误触发会平白多花几分钟，
       // 这里把两段耗时记下来（长期保留也无害）。测完可删掉 Export 那行。
       final exportWatch = Stopwatch()..start();
-      final exported =
-          await exportDataToFile(false, "${App.cachePath}/userdata.picadata");
+      final exported = await exportDataToFile(
+        false,
+        "${App.cachePath}/userdata.picadata",
+        categories: UserDataCategory.webdavSyncCategories,
+      );
       final exportMs = exportWatch.elapsedMilliseconds;
       await client.writeFromFile(
           exported, "${configs[3]}${appdata.settings[46]}.picadata");
@@ -156,7 +159,7 @@ class Webdav {
 
         var cachePath = (await getApplicationCacheDirectory()).path;
         await client.read2File("${configs[3]}$fileName", "$cachePath/picadata");
-        var res = await importData("$cachePath/picadata", onProgress);
+        var res = await importData("$cachePath/picadata", onProgress, null, true);
         return res;
       } catch (e, s) {
         LogManager.addLog(LogLevel.error, "Sync",

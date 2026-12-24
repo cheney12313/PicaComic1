@@ -1,10 +1,12 @@
 import 'dart:convert';
 import 'package:collection/collection.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/comic_source/comic_source.dart';
 import 'package:pica_comic/foundation/app.dart';
+import 'package:pica_comic/foundation/history.dart';
 import 'package:pica_comic/foundation/image_manager.dart';
 import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/network/download.dart';
@@ -23,6 +25,8 @@ import 'package:sqlite3/sqlite3.dart';
 import 'dart:io';
 import '../network/base_comic.dart';
 import '../network/webdav.dart';
+
+part 'local_favorites_marks.dart';
 
 String getCurTime() {
   return DateTime.now()
@@ -63,6 +67,37 @@ final class FavoriteType {
     return ComicSource.sources
             .firstWhereOrNull((element) => element.intKey == key) ??
         (throw "Comic Source Not Found");
+  }
+
+  ComicSource? get comicSourceOrNull {
+    if (key >= 0 && key <= 6) {
+      final sourceKey = comicType.name.toLowerCase();
+      return ComicSource.find(sourceKey);
+    }
+    return ComicSource.sources
+        .firstWhereOrNull((element) => element.intKey == key);
+  }
+
+  String get displayName {
+    final found = comicSourceOrNull;
+    if (found != null) {
+      return found.name;
+    }
+    if (key >= 0 && key <= 6) {
+      final sourceKey = comicType.name.toLowerCase();
+      final builtIn = ComicSource.builtIn
+          .firstWhereOrNull((element) => element.key == sourceKey);
+      if (builtIn != null) {
+        return builtIn.name;
+      }
+      return comicType.name;
+    }
+    final builtIn =
+        ComicSource.builtIn.firstWhereOrNull((element) => element.intKey == key);
+    if (builtIn != null) {
+      return builtIn.name;
+    }
+    return "**Unknown**";
   }
 
   String get name {
@@ -113,7 +148,7 @@ class FavoriteItem {
         ComicType.hitomi => RegExp(r"\d+(?=\.html)").hasMatch(target)
             ? "hitomi${RegExp(r"\d+(?=\.html)").firstMatch(target)?[0]}"
             : target,
-        ComicType.htManga => "ht$target",
+        ComicType.htManga => "Ht$target",
         ComicType.nhentai => "nhentai$target",
         _ => DownloadManager().generateId(type.comicSource.key, target)
       };
@@ -292,18 +327,59 @@ class LocalFavoritesManager {
 
   static LocalFavoritesManager? cache;
 
-  late Database _db;
+  static const _systemTables = {
+    'folder_sync',
+    'folder_order',
+    'comic_marks',
+    'mark_labels',
+    'comic_mark_labels',
+  };
 
-  /// 防止 clearAll() -> init() -> readData() 递归调用（会栈溢出闪退）
-  bool _reading = false;
+  static bool _isSystemTable(String name) {
+    return _systemTables.contains(name) || name.startsWith('sqlite_');
+  }
+
+  late Database _db;
+  bool _dbOpen = false;
+
+  bool get isInitialized => _dbOpen;
+
+  /// Incremented whenever marks or mark labels change.
+  final ValueNotifier<int> marksVersion = ValueNotifier<int>(0);
+  bool _marksCacheDirty = true;
+  List<MarkLabel> _cachedMarkLabels = const <MarkLabel>[];
+  Map<(String, int), ComicMarks> _cachedComicMarks =
+      <(String, int), ComicMarks>{};
+  Map<int, int> _cachedLabelCounts = <int, int>{};
+  Map<(String, int), _MarkedComicInfo> _cachedMarkInfo =
+      <(String, int), _MarkedComicInfo>{};
+
+  /// Counts how many times [backfillMarkedComicsInfo] actually scanned folders
+  /// or history (as opposed to returning early when nothing needed checking).
+  @visibleForTesting
+  int debugBackfillScanCount = 0;
 
   Future<void> init() async {
+    if (_dbOpen) {
+      _db.dispose();
+      _dbOpen = false;
+    }
     _db = sqlite3.open("${App.dataPath}/local_favorite.db");
+    _dbOpen = true;
     _checkAndCreate();
+    _invalidateMarksCache(notify: false);
     await readData();
   }
 
-  void _checkAndCreate() async {
+  void close() {
+    if (_dbOpen) {
+      _db.dispose();
+      _dbOpen = false;
+    }
+    _invalidateMarksCache(notify: false);
+  }
+
+  void _checkAndCreate() {
     final tables = _getTablesWithDB();
     if (!tables.contains('folder_sync')) {
       _db.execute("""
@@ -323,8 +399,8 @@ class LocalFavoritesManager {
       );
     """);
     }
-    tables.remove('folder_sync');
-    tables.remove('folder_order');
+    _createMarkTablesIfMissing(tables);
+    tables.removeWhere(_isSystemTable);
     if(tables.isEmpty)  return;
     var testTable = tables.first;
     // 检查type是否是主键
@@ -406,23 +482,6 @@ class LocalFavoritesManager {
   /// This function will delete current database, then create a new one, finally
   /// import data.
   Future<void> readData() async {
-    // clearAll() 内部会调用 init()，init() 又会调用 readData()；
-    // 这里不加保护会无限递归，导入旧版备份时直接栈溢出闪退。
-    if (_reading) {
-      return;
-    }
-    _reading = true;
-    try {
-      await _readData();
-    } catch (e, s) {
-      LogManager.addLog(
-          LogLevel.error, "LocalFavoritesManager.readData", "$e\n$s");
-    } finally {
-      _reading = false;
-    }
-  }
-
-  Future<void> _readData() async {
     var file = File("${App.dataPath}/localFavorite");
     if (file.existsSync()) {
       Map<String, List<FavoriteItem>> allComics = {};
@@ -453,102 +512,71 @@ class LocalFavoritesManager {
       } catch (e, s) {
         LogManager.addLog(LogLevel.error, "IO", "$e\n$s");
       } finally {
-        try {
-          if (file.existsSync()) {
-            file.deleteSync();
-          }
-        } catch (e) {
-          // ignore
-        }
+        file.deleteSync();
       }
     } else if ((file = File("${App.dataPath}/local_favorite_temp.db"))
         .existsSync()) {
-      Database? tmpDb;
-      try {
-        tmpDb = sqlite3.open(file.path);
+      var tmp_db = sqlite3.open(file.path);
 
-        final tables = tmpDb
-            .select("SELECT name FROM sqlite_master WHERE type='table';")
-            .map((element) => element["name"] as String)
-            .toSet();
-        final folders = tables
-            .where((name) =>
-                name != 'folder_sync' &&
-                name != 'folder_order' &&
-                !name.startsWith('sqlite_'))
-            .toList();
-        LogManager.addLog(LogLevel.info, "LocalFavoritesManager.readData",
-            "read folders from local database $folders");
-        // 旧版本导出的库没有 folder_order 表，直接查会抛 no such table
-        final hasOrder = tables.contains('folder_order');
-        var folderToOrder = <String, int>{};
-        for (var folder in folders) {
-          var order = 0;
-          if (hasOrder) {
-            var res = tmpDb.select("""
-        select * from folder_order
-        where folder_name == ?;
-      """, [folder]);
-            if (res.isNotEmpty) {
-              order = (res.first["order_value"] as int?) ?? 0;
-            }
-          }
-          folderToOrder[folder] = order;
-        }
-        folders.sort((a, b) {
-          return (folderToOrder[a] ?? 0) - (folderToOrder[b] ?? 0);
-        });
-        var res = <FavoriteItemWithFolderInfo>[];
-        for (final folder in folders) {
-          var comics = tmpDb.select("""
-        select * from "$folder";
-      """);
-          LogManager.addLog(LogLevel.info, "LocalFavoritesManager.readData",
-              "read $folder gets ${comics.length} comics");
-          for (var element in comics) {
-            try {
-              res.add(FavoriteItemWithFolderInfo(
-                  FavoriteItem.fromRow(element), folder));
-            } catch (e) {
-              // 单行数据损坏不影响整个导入
-              LogManager.addLog(LogLevel.error,
-                  "LocalFavoritesManager.readData", "skip invalid row: $e");
-            }
-          }
-        }
-        var skips = 0;
-        for (var comic in res) {
-          if (!folderNames.contains(comic.folder)) {
-            createFolder(comic.folder);
-          }
-          if (!comicExists(
-              comic.folder, comic.comic.target, comic.comic.type.key)) {
-            addComic(comic.folder, comic.comic);
-            LogManager.addLog(LogLevel.info, "LocalFavoritesManager",
-                "add comic ${comic.comic.target} to ${comic.folder}");
+      final allTmpTables = tmp_db
+          .select("SELECT name FROM sqlite_master WHERE type='table';")
+          .map((element) => element["name"] as String)
+          .toList();
+      final folders = allTmpTables
+          .where((name) =>
+              !_isSystemTable(name) && !isLegacyMarkInfoTable(tmp_db, name))
+          .toList();
+      LogManager.addLog(LogLevel.info, "LocalFavoritesManager.readData",
+          "read folders from local database $folders");
+      var folderToOrder = <String, int>{};
+      final hasFolderOrder = allTmpTables.contains('folder_order');
+      for (var folder in folders) {
+        if (hasFolderOrder) {
+          var res = tmp_db.select("""
+          select * from folder_order
+          where folder_name == ?;
+        """, [folder]);
+          if (res.isNotEmpty) {
+            folderToOrder[folder] = res.first["order_value"];
           } else {
-            skips++;
+            folderToOrder[folder] = 0;
           }
-        }
-        LogManager.addLog(LogLevel.info, "LocalFavoritesManager",
-            "skipped $skips comics, total ${res.length}");
-      } catch (e, s) {
-        LogManager.addLog(
-            LogLevel.error, "LocalFavoritesManager.readData", "$e\n$s");
-      } finally {
-        try {
-          tmpDb?.dispose();
-        } catch (e) {
-          // ignore
-        }
-        try {
-          if (file.existsSync()) {
-            file.deleteSync();
-          }
-        } catch (e) {
-          // ignore
+        } else {
+          folderToOrder[folder] = 0;
         }
       }
+      folders.sort((a, b) {
+        return folderToOrder[a]! - folderToOrder[b]!;
+      });
+      var res = <FavoriteItemWithFolderInfo>[];
+      for (final folder in folders) {
+        var comics = tmp_db.select("""
+        select * from "$folder";
+      """);
+        LogManager.addLog(LogLevel.info, "LocalFavoritesManager.readData",
+            "read $folder gets ${comics.length} comics");
+        res.addAll(comics.map((element) =>
+            FavoriteItemWithFolderInfo(FavoriteItem.fromRow(element), folder)));
+      }
+      var skips = 0;
+      for (var comic in res) {
+        if (!folderNames.contains(comic.folder)) {
+          createFolder(comic.folder);
+        }
+        if (!comicExists(comic.folder, comic.comic.target, comic.comic.type.key)) {
+          addComic(comic.folder, comic.comic);
+          LogManager.addLog(LogLevel.info, "LocalFavoritesManager",
+              "add comic ${comic.comic.target} to ${comic.folder}");
+        } else {
+          skips++;
+        }
+      }
+      _mergeMarksFromDb(tmp_db, allTmpTables.toSet());
+      backfillMarkedComicsInfo(save: false, forceRecheck: true);
+      LogManager.addLog(LogLevel.info, "LocalFavoritesManager",
+          "skipped $skips comics, total ${res.length}");
+      tmp_db.dispose();
+      file.deleteSync();
     } else {
       LogManager.addLog(LogLevel.info, "LocalFavoritesManager",
           "no local favorites db file found");
@@ -565,8 +593,7 @@ class LocalFavoritesManager {
 
   List<String> _getFolderNamesWithDB() {
     final folders = _getTablesWithDB();
-    folders.remove('folder_sync');
-    folders.remove('folder_order');
+    folders.removeWhere(_isSystemTable);
     var folderToOrder = <String, int>{};
     for (var folder in folders) {
       var res = _db.select("""
@@ -686,11 +713,12 @@ class LocalFavoritesManager {
         throw "name is empty!";
       }
     }
-    if (folderNames.contains(name)) {
+    if (folderNames.contains(name) || _isSystemTable(name)) {
       if (renameWhenInvalidName) {
         var prevName = name;
         int i = 0;
-        while (folderNames.contains(i.toString())) {
+        while (folderNames.contains("$prevName$i") ||
+            _isSystemTable("$prevName$i")) {
           i++;
         }
         name = prevName + i.toString();
@@ -744,8 +772,8 @@ class LocalFavoritesManager {
     }
     var res = _db.select("""
       select * from "$folder"
-      where target == '${comic.target}';
-    """);
+      where target == ? and type == ?;
+    """, [comic.target, comic.type.key]);
     if (res.isNotEmpty) {
       return;
     }
@@ -768,6 +796,8 @@ class LocalFavoritesManager {
           '${comic.tags.join(',').toParam}', '${comic.coverPath.toParam}', '${comic.time.toParam}', ${minValue(folder) - 1});
       """);
     }
+    // A marked comic found nowhere else gets its name and cover from here.
+    refreshMarkInfoIfMarked(comic, save: false);
     updateUI();
     saveData();
     try {
@@ -853,8 +883,11 @@ class LocalFavoritesManager {
   }
 
   Future<void> clearAll() async {
-    _db.dispose();
-    File("${App.dataPath}/local_favorite.db").deleteSync();
+    close();
+    final dbFile = File("${App.dataPath}/local_favorite.db");
+    if (dbFile.existsSync()) {
+      dbFile.deleteSync();
+    }
     await init();
     saveData();
   }
@@ -872,7 +905,7 @@ class LocalFavoritesManager {
   }
 
   void rename(String before, String after) {
-    if (folderNames.contains(after)) {
+    if (folderNames.contains(after) || _isSystemTable(after)) {
       throw "Name already exists!";
     }
     if (after.contains('"')) {
@@ -938,7 +971,7 @@ class LocalFavoritesManager {
   String folderToJsonString(String folderName) {
     var data = <String, dynamic>{};
     data["info"] = "Generated by PicaComic.";
-    data["website"] = "https://github.com/Pacalini/PicaComic";
+    data["website"] = "https://github.com/Et3rW/PicaComic";
     data["name"] = folderName;
     var comics = _db
         .select("select * from \"$folderName\";")
@@ -970,39 +1003,65 @@ class LocalFavoritesManager {
     }
   }
 
-  List<FavoriteItemWithFolderInfo> search(String keyword) {
-    var keywordList = keyword.split(" ");
-    keyword = keywordList.first;
+  List<FavoriteItemWithFolderInfo> search(
+    String keyword, {
+    String? folder,
+    ReadingState? state,
+    Set<int>? labelIds,
+  }) {
+    var words = keyword
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((w) => w.isNotEmpty)
+        .map((w) => w.toLowerCase())
+        .toList();
+    var markFilter = MarkFilter(
+      state: state,
+      labelIds: labelIds ?? const <int>{},
+    );
+    if (words.isEmpty && !markFilter.isActive) {
+      return [];
+    }
+    if (markFilter.isActive) {
+      _ensureMarksCache();
+    }
+
+    bool matchesAll(FavoriteItem comic) {
+      if (markFilter.isActive) {
+        final marks = _cachedComicMarks[(comic.target, comic.type.key)] ??
+            ComicMarks.empty;
+        if (!markFilter.matches(marks)) {
+          return false;
+        }
+      }
+      if (words.isEmpty) {
+        return true;
+      }
+      var name = comic.name.toLowerCase();
+      var author = comic.author.toLowerCase();
+      var tags = comic.tags.map((t) => t.toLowerCase()).toList();
+      return words.every((w) =>
+          name.contains(w) ||
+          author.contains(w) ||
+          tags.any((t) => t.contains(w)));
+    }
+
+    var tables = folder != null
+        ? (folderNames.contains(folder) ? [folder] : const <String>[])
+        : folderNames;
     var comics = <FavoriteItemWithFolderInfo>[];
-    for (var table in folderNames) {
-      keyword = "%$keyword%";
-      var res = _db.select("""
-        SELECT * FROM "$table" 
-        WHERE name LIKE ? OR author LIKE ? OR tags LIKE ?;
-      """, [keyword, keyword, keyword]);
-      for (var comic in res) {
-        comics.add(
-            FavoriteItemWithFolderInfo(FavoriteItem.fromRow(comic), table));
+    for (var table in tables) {
+      // Matched in Dart, not with SQL LIKE, which only ignores the case of
+      // ASCII letters.
+      for (var comic in getAllComics(table)) {
+        if (!matchesAll(comic)) {
+          continue;
+        }
+        comics.add(FavoriteItemWithFolderInfo(comic, table));
+        if (folder == null && comics.length >= 200) {
+          return comics;
+        }
       }
-      if (comics.length > 200) {
-        break;
-      }
-    }
-
-    bool test(FavoriteItemWithFolderInfo comic, String keyword) {
-      if (comic.comic.name.contains(keyword)) {
-        return true;
-      } else if (comic.comic.author.contains(keyword)) {
-        return true;
-      } else if (comic.comic.tags.any((element) => element.contains(keyword))) {
-        return true;
-      }
-      return false;
-    }
-
-    for (var i = 1; i < keywordList.length; i++) {
-      comics =
-          comics.where((element) => test(element, keywordList[i])).toList();
     }
 
     return comics;
@@ -1046,5 +1105,6 @@ class LocalFavoritesManager {
       set name = ?, author = ?, cover_path = ?, tags = ?
       where target == ? and type == ?;
     """, [comic.name, comic.author, comic.coverPath, comic.tags.join(","), comic.target, comic.type.key]);
+    refreshMarkInfoIfMarked(comic, save: false);
   }
 }

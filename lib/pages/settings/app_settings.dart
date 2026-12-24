@@ -626,111 +626,192 @@ Widget _ioPrepBlock(BuildContext context, bool keepAwake,
   );
 }
 
+Set<UserDataCategory>? _lastExportCategories;
+
 void exportDataSetting(BuildContext context) {
   var keepAwake = appdata.ioKeepAwake;
+  final selected = Set<UserDataCategory>.from(
+    _lastExportCategories ?? UserDataCategory.defaultExportCategories,
+  );
 
-  void export(bool includeDownloads) async {
+  void export(Set<UserDataCategory> chosen) async {
+    if (chosen.contains(UserDataCategory.downloads) &&
+        DownloadManager().unavailablePath != null) {
+      showToast(message: "请先处理无法访问的下载目录".tl);
+      return;
+    }
+    _lastExportCategories = Set<UserDataCategory>.from(chosen);
+    final includeDownloads = chosen.contains(UserDataCategory.downloads);
     var dialog = showLoadingDialog(context, allowCancel: false);
-    var res = await runExportData(includeDownloads);
+    var res = await runExportData(includeDownloads, categories: chosen);
     if (context.mounted) {
-      if (res) {
-        dialog.close();
-        showToast(message: "成功导出".tl);
-      } else {
-        dialog.close();
-        showToast(message: "导出失败".tl);
-      }
+      dialog.close();
+      showToast(message: res ? "成功导出".tl : "导出失败".tl);
     }
   }
 
   showDialog(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
-            builder: (context, setState) => AlertDialog(
-                  title: Text("导出用户数据".tl),
-                  content: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text("将导出设置, 账号, 历史记录, 下载内容, 本地收藏等数据".tl),
-                      const SizedBox(height: 4),
-                      _ioPrepBlock(context, keepAwake, (v) {
-                        setState(() => keepAwake = v);
-                        appdata.ioKeepAwake = v;
-                      }),
-                    ],
+            builder: (context, setState) {
+              final hasCredentials = selected.any((c) => c.containsCredentials);
+              return AlertDialog(
+                title: Text("导出用户数据".tl),
+                content: SizedBox(
+                  width: 420,
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        for (final category in UserDataCategory.values)
+                          CheckboxListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            value: selected.contains(category),
+                            title: Text(category.labelKey.tl),
+                            subtitle: category.containsCredentials
+                                ? Text(
+                                    "含密码或登录凭据".tl,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: Theme.of(context).colorScheme.error,
+                                    ),
+                                  )
+                                : null,
+                            onChanged: (v) => setState(() {
+                              if (v == true) {
+                                selected.add(category);
+                              } else {
+                                selected.remove(category);
+                              }
+                            }),
+                          ),
+                        if (hasCredentials)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 4, bottom: 4),
+                            child: Text(
+                              "已勾选包含密码、Cookie 或 API Key 的类别，请妥善保管导出的文件。".tl,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: Theme.of(context).colorScheme.error,
+                              ),
+                            ),
+                          ),
+                        const SizedBox(height: 4),
+                        _ioPrepBlock(context, keepAwake, (v) {
+                          setState(() => keepAwake = v);
+                          appdata.ioKeepAwake = v;
+                        }),
+                      ],
+                    ),
                   ),
-                  actions: [
-                    TextButton(
-                        onPressed: () => App.globalBack(),
-                        child: Text("取消".tl)),
-                    TextButton(
-                        onPressed: () {
-                          App.globalBack();
-                          export(false);
-                        },
-                        child: Text("导出不含下载的数据".tl)),
-                    TextButton(
-                        onPressed: () {
-                          App.globalBack();
-                          export(true);
-                        },
-                        child: Text("导出所有数据".tl))
-                  ],
                 ),
+                actions: [
+                  TextButton(
+                      onPressed: () => App.globalBack(),
+                      child: Text("取消".tl)),
+                  FilledButton(
+                      onPressed: selected.isEmpty
+                          ? null
+                          : () {
+                              App.globalBack();
+                              export(Set<UserDataCategory>.from(selected));
+                            },
+                      child: Text("导出".tl)),
+                ],
+              );
+            },
           ));
 }
 
 void importDataSetting(BuildContext context) {
   var keepAwake = appdata.ioKeepAwake;
+  final selected = UserDataCategory.defaultImportCategories(
+    UserDataCategory.values,
+  )..remove(UserDataCategory.syncConfig);
   showDialog(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
             builder: (context, setState) => AlertDialog(
                   title: Text("导入用户数据".tl),
-                  content: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                          "${"将导入设置, 账号, 历史记录, 下载内容, 本地收藏等数据, 现在的所有数据将会被覆盖".tl}"
-                          "\n${"如果导入的数据中包含下载数据, 则当前的下载数据也将被覆盖".tl}"),
-                      const SizedBox(height: 4),
-                      _ioPrepBlock(context, keepAwake, (v) {
-                        setState(() => keepAwake = v);
-                        appdata.ioKeepAwake = v;
-                      }),
-                    ],
+                  content: SizedBox(
+                    width: 420,
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            "仅导入所选类别；未勾选的类别本机保持不变。".tl,
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: Theme.of(context).colorScheme.outline,
+                            ),
+                          ),
+                          for (final category in UserDataCategory.values)
+                            CheckboxListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              value: selected.contains(category),
+                              title: Text(category.labelKey.tl),
+                              subtitle: Text(
+                                category.importMode.labelKey.tl,
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                              onChanged: (v) => setState(() {
+                                if (v == true) {
+                                  selected.add(category);
+                                } else {
+                                  selected.remove(category);
+                                }
+                              }),
+                            ),
+                          const SizedBox(height: 4),
+                          _ioPrepBlock(context, keepAwake, (v) {
+                            setState(() => keepAwake = v);
+                            appdata.ioKeepAwake = v;
+                          }),
+                        ],
+                      ),
+                    ),
                   ),
                   actions: [
                     TextButton(
                         onPressed: () => App.globalBack(),
                         child: Text("取消".tl)),
-                    TextButton(
-                        onPressed: () async {
-                          App.globalBack();
-                          final dialog = showLoadingDialog(context,
-                              allowCancel: false, message: "正在导入数据".tl);
-                          var ok = false;
-                          try {
-                            ok = await importData(null, (progress) {
-                              // 进度跨 isolate 回传，这里只负责刷 UI
-                              final fraction = progress.fraction;
-                              dialog.setProgress(fraction);
-                              dialog.setMessage(fraction == null
-                                  ? progress.stage.label.tl
-                                  : "${progress.stage.label.tl} "
-                                      "${(fraction * 100).round()}%");
-                            });
-                          } catch (e) {
-                            // importData 内部已兜底，这里再拦一层：
-                            // 无论如何都要把不可取消的加载弹窗关掉，否则 App 会一直卡住
-                            debugPrint("importData failed: $e");
-                          } finally {
-                            dialog.close();
-                          }
-                          showToast(message: ok ? "成功导入".tl : "导入失败".tl);
-                        },
+                    FilledButton(
+                        onPressed: selected.isEmpty
+                            ? null
+                            : () async {
+                                final chosen =
+                                    Set<UserDataCategory>.from(selected);
+                                App.globalBack();
+                                final dialog = showLoadingDialog(context,
+                                    allowCancel: false, message: "正在导入数据".tl);
+                                var ok = false;
+                                try {
+                                  ok = await importData(
+                                    null,
+                                    (progress) {
+                                      final fraction = progress.fraction;
+                                      dialog.setProgress(fraction);
+                                      dialog.setMessage(fraction == null
+                                          ? progress.stage.label.tl
+                                          : "${progress.stage.label.tl} "
+                                              "${(fraction * 100).round()}%");
+                                    },
+                                    chosen,
+                                    !chosen
+                                        .contains(UserDataCategory.syncConfig),
+                                  );
+                                } catch (e) {
+                                  debugPrint("importData failed: $e");
+                                } finally {
+                                  dialog.close();
+                                }
+                                showToast(message: ok ? "成功导入".tl : "导入失败".tl);
+                              },
                         child: Text("继续".tl))
                   ],
                 ),
