@@ -242,6 +242,27 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               ),
             ),
           ListTile(
+            leading: const Icon(Icons.color_lens_outlined),
+            title: Text("阅读器背景色".tl),
+            onTap: () {},
+            trailing: Select(
+              initialValue: appdata.appSettings.readerBackgroundMode,
+              values: [
+                "跟随主题".tl,
+                "黑色".tl,
+                "白色".tl,
+                "灰色".tl,
+                "自动".tl,
+              ],
+              onChange: (int i) {
+                appdata.appSettings.readerBackgroundMode = i;
+                appdata.updateSettings();
+                logic.update();
+                setState(() {});
+              },
+            ),
+          ),
+          ListTile(
             leading: const Icon(Icons.brightness_4),
             title: Text("深色模式下降低图片亮度".tl),
             onTap: () {},

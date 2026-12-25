@@ -542,11 +542,21 @@ class _Settings {
     appdata.settings[0] = value ? "1" : "0";
   }
 
-  bool get useDarkBackground => appdata.settings[81] == "1";
+  /// Reader background mode stored in `appdata.settings[81]`:
+  /// 0 = 跟随主题, 1 = 黑色, 2 = 白色, 3 = 灰色, 4 = 自动（随页面变化）
+  int get readerBackgroundMode => int.tryParse(appdata.settings[81]) ?? 0;
+
+  set readerBackgroundMode(int value) {
+    appdata.settings[81] = value.clamp(0, 4).toString();
+  }
+
+  bool get useDarkBackground => readerBackgroundMode == 1;
 
   set useDarkBackground(bool value) {
     appdata.settings[81] = value ? "1" : "0";
   }
+
+  bool get useAutoBackground => readerBackgroundMode == 4;
 
   bool get fullyHideBlockedWorks => appdata.settings[83] == "1";
 

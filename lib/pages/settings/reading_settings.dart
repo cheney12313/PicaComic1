@@ -159,10 +159,17 @@ class _ReadingSettingsState extends State<ReadingSettings> {
           settingsIndex: 57,
           icon: const Icon(Icons.insert_drive_file_outlined),
         ),
-        SwitchSetting(
-          title: "使用深色背景".tl,
+        SelectSettingWithAppdata(
+          title: "阅读器背景色".tl,
           settingsIndex: 81,
-          icon: const Icon(Icons.dark_mode),
+          options: [
+            "跟随主题".tl,
+            "黑色".tl,
+            "白色".tl,
+            "灰色".tl,
+            "自动（随页面变化）".tl,
+          ],
+          icon: const Icon(Icons.color_lens_outlined),
         ),
         Padding(padding: EdgeInsets.only(bottom: MediaQuery.of(context).padding.bottom))
       ],

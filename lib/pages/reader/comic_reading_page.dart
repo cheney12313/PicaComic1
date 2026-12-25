@@ -3,6 +3,7 @@ library pica_reader;
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -11,6 +12,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:photo_view/photo_view.dart';
 import 'package:photo_view/photo_view_gallery.dart';
+import 'package:pica_comic/pages/reader/auto_background.dart';
 import 'package:pica_comic/comic_source/comic_source.dart';
 import 'package:pica_comic/components/components.dart';
 import 'package:pica_comic/components/custom_slider.dart';
@@ -285,6 +287,42 @@ class ComicReadingPage extends StatelessWidget {
 
   bool get useDarkBackground => appdata.appSettings.useDarkBackground;
 
+  BoxDecoration readerBackgroundDecoration(
+      BuildContext context, ComicReadingPageLogic logic) {
+    return switch (appdata.appSettings.readerBackgroundMode) {
+      1 => const BoxDecoration(color: Colors.black),
+      2 => const BoxDecoration(color: Colors.white),
+      3 => const BoxDecoration(color: Color(0xFF202125)),
+      4 => logic.currentAutoBackground?.toDecoration() ??
+          BoxDecoration(color: Theme.of(context).colorScheme.surface),
+      _ => BoxDecoration(color: Theme.of(context).colorScheme.surface),
+    };
+  }
+
+  Color readerBackgroundPrimaryColor(
+      BuildContext context, ComicReadingPageLogic logic) {
+    return switch (appdata.appSettings.readerBackgroundMode) {
+      1 => Colors.black,
+      2 => Colors.white,
+      3 => const Color(0xFF202125),
+      4 => logic.currentAutoBackground?.primaryColor ??
+          Theme.of(context).colorScheme.surface,
+      _ => Theme.of(context).colorScheme.surface,
+    };
+  }
+
+  bool readerBgIsDark(BuildContext context, ComicReadingPageLogic logic,
+      {bool bottom = false}) {
+    final mode = appdata.appSettings.readerBackgroundMode;
+    if (mode == 1 || mode == 3) return true;
+    if (mode == 2) return false;
+    if (mode == 4) {
+      final autoBg = logic.currentAutoBackground;
+      if (autoBg != null) return bottom ? autoBg.isBottomDark : autoBg.isDark;
+    }
+    return Theme.of(context).brightness == Brightness.dark;
+  }
+
   @override
   Widget build(BuildContext context) {
     // 状态栏/导航栏图标跟随阅读器背景反色（沉浸模式下同样生效）
@@ -325,6 +363,7 @@ class ComicReadingPage extends StatelessWidget {
       BaseImageProvider.setCacheSizeLimit(50 * 1024 * 1024);
       logic.closed = true;
       logic.clearPhotoViewControllers();
+      logic.clearAutoBackgrounds();
       PageTranslationService.instance.clearStatuses();
       // 退出阅读器：恢复正常系统栏并重新下发 App 的主题样式
       // （切 UI mode 会重置状态栏图标外观，否则主界面会留下白色图标）
@@ -366,9 +405,10 @@ class ComicReadingPage extends StatelessWidget {
             StateController.findOrNull<WindowFrameController>()?.resetTheme());
       }
     }, builder: (logic) {
+      final bgDark = readerBgIsDark(context, logic);
       return DefaultTextStyle.merge(
         style: TextStyle(
-          color: useDarkBackground ? Colors.white : null,
+          color: bgDark ? Colors.white : Colors.black87,
           fontSize: 16,
         ),
         child: AnnotatedRegion<SystemUiOverlayStyle>(
@@ -377,7 +417,7 @@ class ComicReadingPage extends StatelessWidget {
             readerChromeColor(context),
           ),
           child: Scaffold(
-          backgroundColor: useDarkBackground ? Colors.black : null,
+          backgroundColor: readerBackgroundPrimaryColor(context, logic),
           endDrawerEnableOpenDragGesture: false,
           key: _scaffoldKey,
           endDrawer: Drawer(

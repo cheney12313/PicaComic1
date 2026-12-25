@@ -67,6 +67,98 @@ class ComicReadingPageLogic extends StateController {
   /// 阅读器页面已关闭.
   bool closed = false;
 
+  /// Per-page automatic background computed from decoded page pixels (Mihon style).
+  final Map<String, ReaderPageBackground> autoBackgrounds = {};
+  final Set<String> _autoBgInFlight = {};
+  ReaderPageBackground? _lastAutoBackground;
+
+  String _autoBgKey(int pageIndex) => '${order}_$pageIndex';
+
+  ReaderPageBackground? get currentAutoBackground {
+    final idx = (index - 1).clamp(0, urls.isEmpty ? 0 : urls.length - 1);
+    final exact = autoBackgrounds[_autoBgKey(idx)];
+    if (exact != null) {
+      _lastAutoBackground = exact;
+      return exact;
+    }
+    // Hold the previous page's background while the newly flipped page finishes
+    // sampling so dark-mode `surface` never flashes between two white pages.
+    return _lastAutoBackground;
+  }
+
+  void clearAutoBackgrounds() {
+    autoBackgrounds.clear();
+    _autoBgInFlight.clear();
+    _lastAutoBackground = null;
+  }
+
+  /// Records a decoded [ui.Image] for [pageIndex] and computes its automatic
+  /// background colour if the reader is in automatic background mode.
+  void computeAutoBackgroundForImage(
+    int pageIndex,
+    ui.Image image, {
+    required bool isLandscape,
+  }) {
+    if (!appdata.appSettings.useAutoBackground || closed) return;
+    final key = _autoBgKey(pageIndex);
+    if (autoBackgrounds.containsKey(key) || _autoBgInFlight.contains(key)) {
+      return;
+    }
+    _autoBgInFlight.add(key);
+    computeAutoBackground(image, isLandscape: isLandscape).then((bg) {
+      _autoBgInFlight.remove(key);
+      if (closed) return;
+      autoBackgrounds[key] = bg;
+      if (pageIndex == index - 1) {
+        _lastAutoBackground = bg;
+        update(["AutoBg", "ToolBar"]);
+      }
+    }).catchError((_) {
+      _autoBgInFlight.remove(key);
+    });
+  }
+
+  /// Resolves [provider] (hitting Flutter's decoded image cache when already
+  /// loaded) to compute the Mihon-style automatic background for [pageIndex].
+  void resolveAutoBackground(
+    int pageIndex,
+    ImageProvider provider,
+    BuildContext context,
+  ) {
+    if (!appdata.appSettings.useAutoBackground || closed) return;
+    if (pageIndex < 0 || pageIndex >= urls.length) return;
+    final key = _autoBgKey(pageIndex);
+    if (autoBackgrounds.containsKey(key) || _autoBgInFlight.contains(key)) {
+      return;
+    }
+    _autoBgInFlight.add(key);
+    final size = MediaQuery.maybeSizeOf(context);
+    final isLandscape = size != null && size.width > size.height;
+    final stream = provider.resolve(createLocalImageConfiguration(context));
+    late final ImageStreamListener listener;
+    listener = ImageStreamListener(
+      (ImageInfo info, bool synchronousCall) {
+        stream.removeListener(listener);
+        computeAutoBackground(info.image, isLandscape: isLandscape).then((bg) {
+          if (closed) return;
+          autoBackgrounds[key] = bg;
+          if (pageIndex == index - 1) {
+            _lastAutoBackground = bg;
+            update(["AutoBg", "ToolBar"]);
+          }
+        }).catchError((_) {}).whenComplete(() {
+          _autoBgInFlight.remove(key);
+          info.dispose();
+        });
+      },
+      onError: (_, __) {
+        stream.removeListener(listener);
+        _autoBgInFlight.remove(key);
+      },
+    );
+    stream.addListener(listener);
+  }
+
   /// 当前章节第 [index] 页(从 0 开始)是否显示译文.
   bool isTranslated(int index) => translateAll;
 
@@ -108,7 +200,7 @@ class ComicReadingPageLogic extends StateController {
       var newIndex = itemScrollListener.itemPositions.value.first.index + 1;
       if(newIndex != index) {
         index = newIndex;
-        update(["ToolBar"]);
+        update(["AutoBg", "ToolBar"]);
       }
     });
   }

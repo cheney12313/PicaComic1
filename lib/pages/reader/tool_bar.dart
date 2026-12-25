@@ -461,6 +461,8 @@ extension ToolBar on ComicReadingPage {
           var text = readingData.hasEp
               ? "$epName : ${comicReadingPageLogic.index}/${comicReadingPageLogic.urls.length}"
               : "${comicReadingPageLogic.index}/${comicReadingPageLogic.urls.length}";
+          final bottomDark =
+              readerBgIsDark(context, comicReadingPageLogic, bottom: true);
           return Stack(
             children: [
               Text(
@@ -470,17 +472,14 @@ extension ToolBar on ComicReadingPage {
                   foreground: Paint()
                     ..style = PaintingStyle.stroke
                     ..strokeWidth = 1.4
-                    ..color = (useDarkBackground ||
-                            Theme.of(context).brightness == Brightness.dark)
-                        ? Colors.black
-                        : Colors.white,
+                    ..color = bottomDark ? Colors.black : Colors.white,
                 ),
               ),
               Text(
                 text,
                 style: TextStyle(
                   fontSize: 14,
-                  color: useDarkBackground ? Colors.white : null,
+                  color: bottomDark ? Colors.white : Colors.black87,
                 ),
               ),
             ],

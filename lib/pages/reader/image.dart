@@ -26,6 +26,10 @@ class ComicImage extends StatefulWidget {
         int? cacheHeight,
         this.translating = false,
         this.translationPageKey,
+        this.onImageDecoded,
+        this.autoBackground = false,
+        this.initialBackground,
+        this.fillParent = false,
       }
   ): image = ResizeImage.resizeIfNeeded(cacheWidth, cacheHeight, image),
   assert(cacheWidth == null || cacheWidth > 0),
@@ -67,6 +71,19 @@ class ComicImage extends StatefulWidget {
 
   final String? translationPageKey;
 
+  final void Function(ui.Image image)? onImageDecoded;
+
+  /// When true, computes and paints a Mihon-style per-page background directly
+  /// behind this page so swiping between light and dark pages never flashes.
+  final bool autoBackground;
+
+  /// Optional pre-computed background so the very first frame has zero flicker.
+  final ReaderPageBackground? initialBackground;
+
+  /// When true (e.g. inside a single-page PhotoViewGallery), fills the full
+  /// viewport with the page's background while fitting the image inside.
+  final bool fillParent;
+
   static void clear() => _ComicImageState.clear();
 
   @override
@@ -84,6 +101,7 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
   late DisposableBuildContext<State<ComicImage>> _scrollAwareContext;
   Object? _lastException;
   ImageStreamCompleterHandle? _completerHandle;
+  ReaderPageBackground? _pageBackground;
 
   static final Map<int, Size> _cache = {};
 
@@ -92,6 +110,7 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _pageBackground = widget.initialBackground;
     WidgetsBinding.instance.addObserver(this);
     _scrollAwareContext = DisposableBuildContext<State<ComicImage>>(this);
   }
@@ -125,7 +144,10 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
   void didUpdateWidget(ComicImage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.image != oldWidget.image) {
+      _pageBackground = widget.initialBackground;
       _resolveImage();
+    } else if (_pageBackground == null && widget.initialBackground != null) {
+      _pageBackground = widget.initialBackground;
     }
   }
 
@@ -179,6 +201,17 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
   }
 
   void _handleImageFrame(ImageInfo imageInfo, bool synchronousCall) {
+    widget.onImageDecoded?.call(imageInfo.image);
+    if (widget.autoBackground && _pageBackground == null) {
+      final size = MediaQuery.maybeSizeOf(context);
+      final isLandscape = size != null && size.width > size.height;
+      computeAutoBackground(imageInfo.image, isLandscape: isLandscape).then((bg) {
+        if (!mounted) return;
+        setState(() {
+          _pageBackground = bg;
+        });
+      }).catchError((_) {});
+    }
     setState(() {
       _replaceImage(info: imageInfo);
       _loadingProgress = null;
@@ -330,8 +363,8 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
         // a new image.
         image: _imageInfo?.image,
         debugImageLabel: _imageInfo?.debugLabel,
-        width: width,
-        height: height,
+        width: widget.fillParent ? null : width,
+        height: widget.fillParent ? null : height,
         scale: _imageInfo?.scale ?? 1.0,
         color: widget.color,
         opacity: widget.opacity,
@@ -354,9 +387,19 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
           child: result,
         );
       }
-      result = SizedBox(
+      if (widget.fillParent) {
+        return Container(
+          width: double.infinity,
+          height: double.infinity,
+          decoration: widget.autoBackground ? _pageBackground?.toDecoration() : null,
+          alignment: widget.alignment,
+          child: result,
+        );
+      }
+      result = Container(
         width: width,
         height: height,
+        decoration: widget.autoBackground ? _pageBackground?.toDecoration() : null,
         child: Center(
           child: result,
         ),
@@ -364,17 +407,29 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
       return result;
     } else {
       // build progress
+      final bgDark = widget.autoBackground && _pageBackground != null
+          ? _pageBackground!.isDark
+          : brightness == Brightness.dark;
+      final loadingChild = Center(
+        child: _ReaderLoadingIndicator(
+          event: _loadingProgress,
+          translating: widget.translating,
+          translationPageKey: widget.translationPageKey,
+          darkBackground: bgDark,
+        ),
+      );
+      if (widget.fillParent) {
+        return Container(
+          width: double.infinity,
+          height: double.infinity,
+          decoration: widget.autoBackground ? _pageBackground?.toDecoration() : null,
+          child: loadingChild,
+        );
+      }
       return SizedBox(
         width: width,
         height: height??300,
-        child: Center(
-          child: _ReaderLoadingIndicator(
-            event: _loadingProgress,
-            translating: widget.translating,
-            translationPageKey: widget.translationPageKey,
-            darkBackground: brightness == Brightness.dark,
-          ),
-        ),
+        child: loadingChild,
       );
     }
   }

@@ -52,6 +52,7 @@ extension ImageExt on ComicReadingPage {
           precacheComicImage(logic, context, index + 1, target);
 
           ImageProvider image = createImageProvider(type, logic, index, target);
+          final isLandscape = width > height;
           return ComicImage(
             filterQuality: FilterQuality.medium,
             image: image,
@@ -60,18 +61,35 @@ extension ImageExt on ComicReadingPage {
             fit: BoxFit.cover,
             translating: logic.isTranslated(index),
             translationPageKey: logic.data.translationKey(logic.order, index),
+            autoBackground: appdata.appSettings.useAutoBackground,
+            initialBackground: logic.autoBackgrounds['${logic.order}_$index'],
+            onImageDecoded: (decoded) => logic.computeAutoBackgroundForImage(
+              index,
+              decoded,
+              isLandscape: isLandscape,
+            ),
           );
         },
       );
     }
 
-    final decoration = BoxDecoration(
-      color: useDarkBackground ? Colors.black : Theme.of(context).colorScheme.surface,
-    );
+    const transparentDecoration = BoxDecoration(color: Colors.transparent);
+
+    Widget wrapWithAutoBackground(Widget child) {
+      return StateBuilder<ComicReadingPageLogic>(
+        id: "AutoBg",
+        builder: (logic) => AnimatedContainer(
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOut,
+          decoration: readerBackgroundDecoration(context, logic),
+          child: child,
+        ),
+      );
+    }
 
     Widget buildType123() {
-      return PhotoViewGallery.builder(
-        backgroundDecoration: decoration,
+      return wrapWithAutoBackground(PhotoViewGallery.builder(
+        backgroundDecoration: transparentDecoration,
         key: Key(logic.readingMethod.index.toString()),
         reverse: appdata.readingMethod == "2",
         scrollDirection:
@@ -81,6 +99,9 @@ extension ImageExt on ComicReadingPage {
           ImageProvider? imageProvider;
           if (index != 0 && index != logic.urls.length + 1) {
             imageProvider = createImageProvider(type, logic, index - 1, target);
+            if (appdata.appSettings.useAutoBackground) {
+              logic.resolveAutoBackground(index - 1, imageProvider, context);
+            }
           } else {
             return PhotoViewGalleryPageOptions.customChild(
                 scaleStateController: PhotoViewScaleStateController(),
@@ -101,6 +122,34 @@ extension ImageExt on ComicReadingPage {
           }
 
           logic.photoViewControllers[index] ??= PhotoViewController();
+
+          if (appdata.appSettings.useAutoBackground) {
+            final pageIdx = index - 1;
+            final size = MediaQuery.sizeOf(context);
+            return PhotoViewGalleryPageOptions.customChild(
+              controller: logic.photoViewControllers[index],
+              heroAttributes:
+                  PhotoViewHeroAttributes(tag: "$index/${logic.urls.length}"),
+              child: ComicImage(
+                key: ValueKey('${logic.order}_$pageIdx'),
+                image: imageProvider,
+                fit: getFit(),
+                filterQuality: FilterQuality.medium,
+                fillParent: true,
+                autoBackground: true,
+                initialBackground:
+                    logic.autoBackgrounds['${logic.order}_$pageIdx'],
+                translating: logic.isTranslated(pageIdx),
+                translationPageKey:
+                    logic.data.translationKey(logic.order, pageIdx),
+                onImageDecoded: (decoded) => logic.computeAutoBackgroundForImage(
+                  pageIdx,
+                  decoded,
+                  isLandscape: size.width > size.height,
+                ),
+              ),
+            );
+          }
 
           return PhotoViewGalleryPageOptions(
             filterQuality: FilterQuality.medium,
@@ -168,7 +217,7 @@ extension ImageExt on ComicReadingPage {
               event: event,
               translating: logic.translateAll,
               translationPageKey: pageKey,
-              darkBackground: useDarkBackground,
+              darkBackground: readerBgIsDark(context, logic),
             ),
           );
         },
@@ -187,10 +236,21 @@ extension ImageExt on ComicReadingPage {
             logic.jumpToNextChapter();
           } else {
             logic.index = i;
+            if (appdata.appSettings.useAutoBackground) {
+              for (final p in [i - 1, i, i - 2]) {
+                if (p >= 0 && p < logic.urls.length) {
+                  logic.resolveAutoBackground(
+                    p,
+                    createImageProvider(type, logic, p, target),
+                    context,
+                  );
+                }
+              }
+            }
             logic.update();
           }
         },
-      );
+      ));
     }
 
     Widget buildComicImageOrEmpty({
@@ -201,7 +261,7 @@ extension ImageExt on ComicReadingPage {
       if(imageIndex < 0 || imageIndex >= logic.urls.length){
         return const SizedBox();
       }
-
+      final size = MediaQuery.sizeOf(context);
       return ComicImage(
         key: ValueKey(imageIndex),
         image: createImageProvider(
@@ -210,6 +270,13 @@ extension ImageExt on ComicReadingPage {
         alignment: alignment,
         translating: logic.isTranslated(imageIndex),
         translationPageKey: logic.data.translationKey(logic.order, imageIndex),
+        autoBackground: appdata.appSettings.useAutoBackground,
+        initialBackground: logic.autoBackgrounds['${logic.order}_$imageIndex'],
+        onImageDecoded: (decoded) => logic.computeAutoBackgroundForImage(
+          imageIndex,
+          decoded,
+          isLandscape: size.width > size.height,
+        ),
       );
     }
 
@@ -224,9 +291,9 @@ extension ImageExt on ComicReadingPage {
         return count + 2;
       }
 
-      return PhotoViewGallery.builder(
+      return wrapWithAutoBackground(PhotoViewGallery.builder(
         key: Key(logic.readingMethod.index.toString()),
-        backgroundDecoration: decoration,
+        backgroundDecoration: transparentDecoration,
         itemCount: calcItemCount(),
         reverse: logic.readingMethod == ReadingMethod.twoPageReversed,
         builder: (BuildContext context, int index) {
@@ -295,7 +362,7 @@ extension ImageExt on ComicReadingPage {
             logic.update();
           }
         },
-      );
+      ));
     }
 
     Widget body;
@@ -304,8 +371,8 @@ extension ImageExt on ComicReadingPage {
       body = buildType123();
     } else if (appdata.readingMethod == "4") {
       logic.photoViewControllers[0] ??= PhotoViewController();
-      body = PhotoView.customChild(
-          backgroundDecoration: decoration,
+      body = wrapWithAutoBackground(PhotoView.customChild(
+          backgroundDecoration: transparentDecoration,
           key: Key(logic.order.toString()),
           minScale: 1.0,
           maxScale: 2.5,
@@ -326,7 +393,7 @@ extension ImageExt on ComicReadingPage {
           child: SizedBox(
               width: MediaQuery.of(context).size.width,
               height: MediaQuery.of(context).size.height,
-              child: buildType4()));
+              child: buildType4())));
     } else {
       body = buildType56();
     }
@@ -452,7 +519,11 @@ extension ImageExt on ComicReadingPage {
       if (index >= logic.urls.length || logic.requestedLoadingItems[index]) {
         return;
       }
-      precacheImage(createImageProvider(type, logic, index, target), context);
+      final provider = createImageProvider(type, logic, index, target);
+      precacheImage(provider, context);
+      if (appdata.appSettings.useAutoBackground) {
+        logic.resolveAutoBackground(index, provider, context);
+      }
     }
     if (!ImageManager.haveTask) {
       precacheNum += 3;
