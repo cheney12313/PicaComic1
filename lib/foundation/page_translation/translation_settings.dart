@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:pica_comic/foundation/app.dart';
 
+import 'ocr_types.dart';
 import 'translator.dart';
 
 /// Direction of typeset translations on the page.
@@ -40,6 +41,23 @@ enum TranslationLetteringMode {
       values.firstWhere((v) => v.token == token, orElse: () => erase);
 }
 
+/// Configurable reasoning / thinking depth for models that support it
+/// (e.g. Gemini 2.5 / 3.x / 4.x).
+enum TranslationThinkingLevel {
+  minimal('minimal', '极速（最低/关闭）'),
+  low('low', '轻量思考'),
+  medium('medium', '均衡思考'),
+  high('high', '深度思考');
+
+  const TranslationThinkingLevel(this.token, this.label);
+
+  final String token;
+  final String label;
+
+  static TranslationThinkingLevel fromToken(Object? token) =>
+      values.firstWhere((v) => v.token == token, orElse: () => minimal);
+}
+
 /// Page translation settings, kept in their own file
 /// (`page_translation.json` in the app's data directory).
 ///
@@ -66,6 +84,9 @@ class TranslationSettings extends ChangeNotifier {
   var _targetCode = 'zh';
   var _orientation = TranslationOrientation.followOriginal;
   var _letteringMode = TranslationLetteringMode.erase;
+  var _thinkingLevel = TranslationThinkingLevel.minimal;
+  var _autoDownloadFonts = true;
+  final Map<TextStyleKind, String> _customFonts = {};
   var _providers = <TranslatorProvider>[];
   String? _activeId;
   var _prompt = '';
@@ -75,6 +96,16 @@ class TranslationSettings extends ChangeNotifier {
   TranslationOrientation get orientation => _orientation;
 
   TranslationLetteringMode get letteringMode => _letteringMode;
+
+  TranslationThinkingLevel get thinkingLevel => _thinkingLevel;
+
+  bool get autoDownloadFonts => _autoDownloadFonts;
+
+  Map<TextStyleKind, String?> get customFonts => {
+        for (final k in TextStyleKind.values) k: _customFonts[k],
+      };
+
+  String? customFontFor(TextStyleKind kind) => _customFonts[kind];
 
   List<TranslatorProvider> get providers => List.unmodifiable(_providers);
 
@@ -97,6 +128,18 @@ class TranslationSettings extends ChangeNotifier {
       _targetCode = TargetLanguage.of(json['target'] as String?).code;
       _orientation = TranslationOrientation.fromToken(json['orientation']);
       _letteringMode = TranslationLetteringMode.fromToken(json['lettering']);
+      _thinkingLevel = TranslationThinkingLevel.fromToken(json['thinkingLevel']);
+      _autoDownloadFonts = json['autoDownloadFonts'] is bool
+          ? json['autoDownloadFonts'] as bool
+          : true;
+      _customFonts.clear();
+      if (json['customFonts'] is Map) {
+        (json['customFonts'] as Map).forEach((k, v) {
+          if (k is String && v is String && v.isNotEmpty) {
+            _customFonts[TextStyleKind.fromToken(k)] = v;
+          }
+        });
+      }
       _providers = [
         if (json['providers'] is List)
           for (var item in json['providers'] as List)
@@ -116,6 +159,11 @@ class TranslationSettings extends ChangeNotifier {
         'target': _targetCode,
         'orientation': _orientation.token,
         'lettering': _letteringMode.token,
+        'thinkingLevel': _thinkingLevel.token,
+        'autoDownloadFonts': _autoDownloadFonts,
+        'customFonts': {
+          for (final entry in _customFonts.entries) entry.key.name: entry.value,
+        },
         'providers': [
           for (var provider in _providers)
             (keys ? provider : provider.copyWith(key: '')).toJson(),
@@ -307,6 +355,28 @@ class TranslationSettings extends ChangeNotifier {
   void setLetteringMode(TranslationLetteringMode value) {
     if (_letteringMode == value) return;
     _letteringMode = value;
+    _save();
+  }
+
+  void setThinkingLevel(TranslationThinkingLevel value) {
+    if (_thinkingLevel == value) return;
+    _thinkingLevel = value;
+    _save();
+  }
+
+  void setAutoDownloadFonts(bool value) {
+    if (_autoDownloadFonts == value) return;
+    _autoDownloadFonts = value;
+    _save();
+  }
+
+  void setCustomFont(TextStyleKind kind, String? fileName) {
+    if (fileName == null || fileName.isEmpty) {
+      if (_customFonts.remove(kind) == null) return;
+    } else {
+      if (_customFonts[kind] == fileName) return;
+      _customFonts[kind] = fileName;
+    }
     _save();
   }
 

@@ -287,6 +287,7 @@ Future<Uint8List> renderTranslatedPage(
   TranslationOrientation orientation = TranslationOrientation.followOriginal,
   String targetLanguageCode = 'zh',
   String? fontFamily,
+  Map<TextStyleKind, String?>? styleFontFamilies,
   RenderTiming? timing,
   @visibleForTesting bool preferLineBackingOnSmear = false,
   @visibleForTesting
@@ -348,6 +349,7 @@ Future<Uint8List> renderTranslatedPage(
         forceStroke: prepared[i].forceStroke,
         clearLeftPx: prepared[i].clearLeftPx,
         clearRightPx: prepared[i].clearRightPx,
+        originalStyle: prepared[i].originalStyle,
       ),
   ];
 
@@ -437,12 +439,14 @@ Future<Uint8List> renderTranslatedPage(
       try {
         beforeDrawBlock?.call(i, active[i]);
         var typeset = pageTypeset!.blocks[i];
+        var resolvedFont =
+            styleFontFamilies?[typeset.styleKind] ?? fontFamily;
         _drawTypesetBlock(
           canvas,
           typeset,
           size,
           locale: locale,
-          fontFamily: fontFamily,
+          fontFamily: resolvedFont,
         );
       } catch (_) {
         _drawLegacyBlock(canvas, active[i], size,
@@ -611,11 +615,18 @@ void _drawGlyph(
     return;
   }
 
+  FontWeight resolveWeight(int v) {
+    if (v >= 850) return FontWeight.w900;
+    if (v >= 650) return FontWeight.w700;
+    if (v <= 450) return FontWeight.w400;
+    return FontWeight.w500;
+  }
+
   TextPainter buildPainter({required bool stroke}) {
     var style = TextStyle(
       fontSize: glyph.fontSize,
       height: 1.0,
-      fontWeight: FontWeight.w500,
+      fontWeight: resolveWeight(typeset.fontWeightValue),
       fontFamily: fontFamily,
       locale: locale,
       color: stroke ? null : fillColor,

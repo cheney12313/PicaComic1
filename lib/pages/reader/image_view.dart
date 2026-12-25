@@ -58,6 +58,8 @@ extension ImageExt on ComicReadingPage {
             width: imageWidth,
             height: imageWidth * 1.2,
             fit: BoxFit.cover,
+            translating: logic.isTranslated(index),
+            translationPageKey: logic.data.translationKey(logic.order, index),
           );
         },
       );
@@ -156,18 +158,20 @@ extension ImageExt on ComicReadingPage {
           );
         },
         pageController: logic.pageController,
-        loadingBuilder: (context, event) => Center(
-          child: SizedBox(
-            width: 20.0,
-            height: 20.0,
-            child: CircularProgressIndicator(
-              backgroundColor: context.colorScheme.surfaceContainerHigh,
-              value: event == null || event.expectedTotalBytes == null
-                  ? null
-                  : event.cumulativeBytesLoaded / event.expectedTotalBytes!,
+        loadingBuilder: (context, event) {
+          final idx = logic.index - 1;
+          final pageKey = idx >= 0 && idx < logic.urls.length
+              ? logic.data.translationKey(logic.order, idx)
+              : null;
+          return Center(
+            child: _ReaderLoadingIndicator(
+              event: event,
+              translating: logic.translateAll,
+              translationPageKey: pageKey,
+              darkBackground: useDarkBackground,
             ),
-          ),
-        ),
+          );
+        },
         onPageChanged: (i) {
           if (i == 0) {
             if (!logic.data.hasEp) {
@@ -204,6 +208,8 @@ extension ImageExt on ComicReadingPage {
             type, logic, imageIndex, target),
         fit: fit,
         alignment: alignment,
+        translating: logic.isTranslated(imageIndex),
+        translationPageKey: logic.data.translationKey(logic.order, imageIndex),
       );
     }
 
@@ -457,5 +463,156 @@ extension ImageExt on ComicReadingPage {
         precacheImage(createImageProvider(type, logic, index, target), context);
       }
     }
+  }
+}
+
+/// Reader image loading indicator:
+/// - When translation is OFF: shows percentage + real-time network speed only.
+/// - When translation is ON: shows download percentage/speed, then switches to
+///   live [PageTranslationService] pipeline stages (cache → decode → OCR →
+///   AI translate → lettering) with percentage.
+class _ReaderLoadingIndicator extends StatefulWidget {
+  const _ReaderLoadingIndicator({
+    required this.event,
+    this.translating = false,
+    this.translationPageKey,
+    this.darkBackground = false,
+  });
+
+  final ImageChunkEvent? event;
+  final bool translating;
+  final String? translationPageKey;
+  final bool darkBackground;
+
+  @override
+  State<_ReaderLoadingIndicator> createState() =>
+      _ReaderLoadingIndicatorState();
+}
+
+class _ReaderLoadingIndicatorState extends State<_ReaderLoadingIndicator> {
+  int _lastBytes = 0;
+  DateTime _lastSampleAt = DateTime.now();
+  double? _bytesPerSec;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastBytes = widget.event?.cumulativeBytesLoaded ?? 0;
+    _lastSampleAt = DateTime.now();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ReaderLoadingIndicator oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final ev = widget.event;
+    if (ev == null) {
+      _lastBytes = 0;
+      _bytesPerSec = null;
+      _lastSampleAt = DateTime.now();
+      return;
+    }
+    final bytes = ev.cumulativeBytesLoaded;
+    final now = DateTime.now();
+    if (bytes < _lastBytes) {
+      _lastBytes = bytes;
+      _bytesPerSec = null;
+      _lastSampleAt = now;
+      return;
+    }
+    final elapsedMs = now.difference(_lastSampleAt).inMilliseconds;
+    if (elapsedMs >= 250 && bytes > _lastBytes) {
+      final instant = (bytes - _lastBytes) / (elapsedMs / 1000.0);
+      _bytesPerSec =
+          _bytesPerSec == null ? instant : _bytesPerSec! * 0.6 + instant * 0.4;
+      _lastBytes = bytes;
+      _lastSampleAt = now;
+    }
+  }
+
+  static String? _formatSpeed(double? bps) {
+    if (bps == null || bps <= 0) return null;
+    if (bps >= 1024 * 1024) {
+      return '${(bps / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+    }
+    if (bps >= 1024) {
+      return '${(bps / 1024).toStringAsFixed(0)} KB/s';
+    }
+    return '${bps.round()} B/s';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final textColor = widget.darkBackground
+        ? Colors.white70
+        : Theme.of(context).colorScheme.onSurfaceVariant;
+    final trackColor = widget.darkBackground
+        ? Colors.white24
+        : Theme.of(context).colorScheme.surfaceContainerHigh;
+
+    Widget buildContent(PageTranslationStatus? status) {
+      final ev = widget.event;
+      final expected = ev?.expectedTotalBytes;
+      final loaded = ev?.cumulativeBytesLoaded ?? 0;
+      final isWaitingTranslation = widget.translating &&
+          status != null &&
+          status.state == PageTranslationState.working;
+
+      double? progress;
+      String? label;
+
+      if (isWaitingTranslation) {
+        progress = status.progress;
+        final pct = progress != null ? ' ${(progress * 100).round()}%' : '';
+        label = '${status.stageLabel}$pct';
+      } else {
+        if (expected != null && expected > 0) {
+          progress = (loaded / expected).clamp(0.0, 1.0);
+        }
+        final pctStr = progress != null ? '${(progress * 100).round()}%' : null;
+        final speedStr = _formatSpeed(_bytesPerSec);
+        if (pctStr != null && speedStr != null) {
+          label = '$pctStr · $speedStr';
+        } else {
+          label = pctStr ?? speedStr;
+        }
+      }
+
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 26,
+            height: 26,
+            child: CircularProgressIndicator(
+              backgroundColor: trackColor,
+              strokeWidth: 3,
+              value: progress,
+            ),
+          ),
+          if (label != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                color: textColor,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ],
+      );
+    }
+
+    if (!widget.translating || widget.translationPageKey == null) {
+      return buildContent(null);
+    }
+    final service = PageTranslationService.instance;
+    return ListenableBuilder(
+      listenable: service,
+      builder: (_, __) => buildContent(
+        service.statusOf(widget.translationPageKey!),
+      ),
+    );
   }
 }

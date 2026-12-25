@@ -80,6 +80,7 @@ class BlockPrepData {
     this.forceStroke = false,
     this.clearLeftPx,
     this.clearRightPx,
+    this.originalStyle = const OriginalTextStyle(),
     this.failed = false,
   });
 
@@ -95,6 +96,7 @@ class BlockPrepData {
   final bool forceStroke;
   final double? clearLeftPx;
   final double? clearRightPx;
+  final OriginalTextStyle originalStyle;
   final bool failed;
 }
 
@@ -119,6 +121,7 @@ class PreparedBlock {
     this.forceStroke = false,
     this.clearLeftPx,
     this.clearRightPx,
+    this.originalStyle = const OriginalTextStyle(),
     this.failed = false,
   });
 
@@ -132,6 +135,7 @@ class PreparedBlock {
   final bool forceStroke;
   final double? clearLeftPx;
   final double? clearRightPx;
+  final OriginalTextStyle originalStyle;
   final bool failed;
 }
 
@@ -149,6 +153,7 @@ List<PreparedBlock> _materializeTransfer(PagePrepTransfer transfer) {
         forceStroke: b.forceStroke,
         clearLeftPx: b.clearLeftPx,
         clearRightPx: b.clearRightPx,
+        originalStyle: b.originalStyle,
         failed: b.failed,
         patch: b.patchRect != null && b.patchLength > 0 && allBytes != null
             ? ErasePatch(
@@ -237,6 +242,13 @@ PagePrepTransfer _prepareOnCurrentIsolate(
             _measureSideClearance(image, blocks[i], shapes[i].backgroundColor);
       }
 
+      var originalStyle = _extractOriginalTextStyle(
+        image,
+        blocks[i],
+        shapes[i],
+        estimateOriginalFontSize(blocks[i]),
+      );
+
       var patch = result.patch;
       var offset = totalPatchBytes;
       var len = 0;
@@ -258,6 +270,7 @@ PagePrepTransfer _prepareOnCurrentIsolate(
         forceStroke: result.forceStroke,
         clearLeftPx: clearLeft,
         clearRightPx: clearRight,
+        originalStyle: originalStyle,
       ));
     } catch (_) {
       outBlocks.add(BlockPrepData(
@@ -863,10 +876,10 @@ EraseResult? _eraseBubbleComponents(
 
 // ---- Free-text erasing (text directly on artwork) ---------------------------
 
-const _glyphDilateMin = 2;
-const _outlineOfGlyph = 0.08;
-const _maxOutlinePx = 8;
-const _haloDilate = 5;
+const _glyphDilateMin = 1;
+const _outlineOfGlyph = 0.05;
+const _maxOutlinePx = 3;
+const _haloDilate = 4;
 const _haloStdDevMax = 18.0;
 const _smearRatioMax = 2.5;
 const _smearRatioMin = 0.6;
@@ -883,8 +896,8 @@ EraseResult _eraseFree(
   var reach = math
       .max(_glyphDilateMin, (fontSize * _outlineOfGlyph).round())
       .clamp(_glyphDilateMin, _maxOutlinePx);
-  var outlineR = (fontSize * 0.14).round().clamp(3, 10);
-  var pad = math.max(18, reach + outlineR + _haloDilate + 6);
+  var outlineR = (fontSize * 0.09).round().clamp(2, 5);
+  var pad = math.max(14, reach + outlineR + _haloDilate + 4);
   var cropRect = PixelRect(
     block.rect.left - pad,
     block.rect.top - pad,
@@ -928,6 +941,10 @@ EraseResult _eraseFree(
       : [local];
 
   var darkText = colorLum(block.foreground) < colorLum(block.background);
+  var fgR = (block.foreground >> 16) & 0xFF;
+  var fgG = (block.foreground >> 8) & 0xFF;
+  var fgB = block.foreground & 0xFF;
+  var fgLum = rgbLum(fgR, fgG, fgB);
   var core = Uint8List(w * h);
   var zoneMask = Uint8List(w * h);
   var glyphCount = 0;
@@ -938,6 +955,14 @@ EraseResult _eraseFree(
     if (z.width < 2 || z.height < 2) continue;
     var thr = _otsuThresholdRect(gray, w, z);
     sumThr += thr;
+
+    // Count how much of this zone Otsu would classify as ink. When outlined
+    // text (e.g. black letters with thick white outline) sits over a dark
+    // background, Otsu lumps the dark background together with the ink (>45%
+    // of the zone), which would erase the entire column into a solid color
+    // block. In that case, switch to tight foreground-color matching instead.
+    var zArea = 0;
+    var otsuHits = 0;
     for (var y = z.top; y < z.bottom; y++) {
       var row = y * w;
       for (var x = z.left; x < z.right; x++) {
@@ -946,12 +971,30 @@ EraseResult _eraseFree(
           zoneMask[idx] = 1;
           zoneArea++;
         }
+        zArea++;
         var v = gray[idx];
-        if (darkText ? v <= thr : v > thr) {
-          if (core[idx] == 0) {
-            core[idx] = 1;
-            glyphCount++;
-          }
+        if (darkText ? v <= thr : v > thr) otsuHits++;
+      }
+    }
+
+    var useFgColor = zArea > 0 && otsuHits / zArea > 0.45;
+    for (var y = z.top; y < z.bottom; y++) {
+      var row = y * w;
+      for (var x = z.left; x < z.right; x++) {
+        var idx = row + x;
+        var v = gray[idx];
+        bool isInk;
+        if (useFgColor) {
+          var p = idx * 4;
+          isInk = colorDist(crop[p], crop[p + 1], crop[p + 2], fgR, fgG, fgB) <=
+                  56 &&
+              (v - fgLum).abs() <= 48;
+        } else {
+          isInk = darkText ? v <= thr : v > thr;
+        }
+        if (isInk && core[idx] == 0) {
+          core[idx] = 1;
+          glyphCount++;
         }
       }
     }
@@ -973,6 +1016,12 @@ EraseResult _eraseFree(
       glyph, core, gray, w, h, zoneMask, outlineR, darkText, avgThr);
 
   var glyphDil = dilateMask(glyph, w, h, reach);
+  // Keep free-text erasing tightly bounded near the detected line zones so it
+  // does not bleed far into surrounding artwork.
+  var zoneLimit = dilateMask(zoneMask, w, h, math.max(2, reach));
+  for (var i = 0; i < glyphDil.length; i++) {
+    if (zoneLimit[i] == 0) glyphDil[i] = 0;
+  }
 
   // Protect other blocks' line rects.
   var protMask = _buildProtectedMask(protectedRects, cropRect, w, h);
@@ -1015,8 +1064,10 @@ EraseResult _eraseFree(
     );
   }
 
-  // 2) Ray inpainting across the stroke+outline mask.
-  var maxRay = (fontSize * 1.6).round().clamp(24, 68);
+  // 2) Ray inpainting across the stroke+outline mask. Rays terminate at the
+  //    first unmasked pixel, so a generous cap lets large/tilted title glyphs
+  //    find their surrounding artwork without smearing small text.
+  var maxRay = (fontSize * 1.6).round().clamp(20, 96);
   var fullOut = Uint8List.fromList(crop);
   var patchOut = Uint8List(w * h * 4);
   var bounds = _ModBounds(w, h);
@@ -1076,7 +1127,7 @@ EraseResult _eraseFree(
   // translation. Either fall back to per-line opaque backing strips (when
   // rays mostly failed or line-backing mode is selected), or keep the ray
   // inpaint patch and add a bold stroke to the translation.
-  var veryPoorInpaint = !bounds.hasAny || unreachedRatio > 0.25;
+  var veryPoorInpaint = !bounds.hasAny || unreachedRatio > 0.65;
   if (preferLineBackingOnSmear || veryPoorInpaint) {
     return EraseResult(
       erased: false,
@@ -1085,10 +1136,10 @@ EraseResult _eraseFree(
       useLineBacking: true,
     );
   }
-  // Rays across busy artwork leave star-shaped streaks; blurred, the area
-  // reads as haze and the translation stands out from it.
+  // Rays across busy artwork leave star-shaped streaks; a tight, gentle blur
+  // softens them without creating a large foggy cloud over surrounding art.
   _blurMasked(fullOut, patchOut, w, h, glyphDil,
-      (fontSize * 0.2).round().clamp(3, 16));
+      (fontSize * 0.08).round().clamp(2, 5));
   return EraseResult(
     erased: true,
     method: EraseMethod.inpaintFallback,
@@ -1633,4 +1684,150 @@ _Stats _maskStats(Uint8List gray, Uint8List mask) {
     n++;
   }
   return n == 0 ? (255, 255, 255) : (sr ~/ n, sg ~/ n, sb ~/ n);
+}
+
+/// Samples the original glyphs inside [block.rect] to estimate stroke weight,
+/// typeface style ([TextStyleKind]), and whether the original lettering has a
+/// contrasting outline ring.
+OriginalTextStyle _extractOriginalTextStyle(
+  RgbaImage image,
+  BlockRegion block,
+  BubbleShape shape,
+  double fontSize,
+) {
+  final r = block.rect.clamp(image.width, image.height);
+  if (r.width < 4 || r.height < 4 || fontSize <= 0) {
+    return const OriginalTextStyle();
+  }
+
+  final fg = block.foreground;
+  final fgR = (fg >> 16) & 0xFF;
+  final fgG = (fg >> 8) & 0xFF;
+  final fgB = fg & 0xFF;
+  final fgLum = rgbLum(fgR, fgG, fgB);
+
+  final bg = shape.backgroundColor;
+  final bgR = (bg >> 16) & 0xFF;
+  final bgG = (bg >> 8) & 0xFF;
+  final bgB = bg & 0xFF;
+  final bgLum = rgbLum(bgR, bgG, bgB);
+
+  final w = r.width;
+  final h = r.height;
+  final inkMask = Uint8List(w * h);
+  var inkCount = 0;
+
+  for (var y = 0; y < h; y++) {
+    final imgRow = (r.top + y) * image.width;
+    final maskRow = y * w;
+    for (var x = 0; x < w; x++) {
+      final p = (imgRow + r.left + x) * 4;
+      final pr = image.pixels[p];
+      final pg = image.pixels[p + 1];
+      final pb = image.pixels[p + 2];
+      final dFg = colorDist(pr, pg, pb, fgR, fgG, fgB);
+      final dBg = colorDist(pr, pg, pb, bgR, bgG, bgB);
+      if (dFg < dBg && dBg >= 36) {
+        inkMask[maskRow + x] = 1;
+        inkCount++;
+      }
+    }
+  }
+
+  if (inkCount < 12) return const OriginalTextStyle();
+
+  // Estimate stroke width via morphological area / perimeter ratio:
+  // for a stroke of width t, area ≈ L * t and perimeter ≈ 2 * L => t ≈ 2 * A / P.
+  var edgeCount = 0;
+  final ringRs = <int>[];
+  final ringGs = <int>[];
+  final ringBs = <int>[];
+  var ringTotal = 0;
+  var ringContrast = 0;
+
+  for (var y = 0; y < h; y++) {
+    final row = y * w;
+    for (var x = 0; x < w; x++) {
+      final idx = row + x;
+      if (inkMask[idx] != 0) {
+        final onEdge = x == 0 ||
+            x == w - 1 ||
+            y == 0 ||
+            y == h - 1 ||
+            inkMask[idx - 1] == 0 ||
+            inkMask[idx + 1] == 0 ||
+            inkMask[idx - w] == 0 ||
+            inkMask[idx + w] == 0;
+        if (onEdge) edgeCount++;
+      } else {
+        // Non-ink pixel immediately adjacent to ink: candidate outline ring.
+        final nearInk = (x > 0 && inkMask[idx - 1] != 0) ||
+            (x + 1 < w && inkMask[idx + 1] != 0) ||
+            (y > 0 && inkMask[idx - w] != 0) ||
+            (y + 1 < h && inkMask[idx + w] != 0);
+        if (nearInk) {
+          ringTotal++;
+          final p = ((r.top + y) * image.width + r.left + x) * 4;
+          final pr = image.pixels[p];
+          final pg = image.pixels[p + 1];
+          final pb = image.pixels[p + 2];
+          final lum = rgbLum(pr, pg, pb);
+          if ((lum - fgLum).abs() >= 70 && (lum - bgLum).abs() >= 48) {
+            ringContrast++;
+            ringRs.add(pr);
+            ringGs.add(pg);
+            ringBs.add(pb);
+          }
+        }
+      }
+    }
+  }
+
+  final strokeWidthPx = edgeCount > 0 ? (2.0 * inkCount / edgeCount) : 0.0;
+  final strokeRatio = (strokeWidthPx / fontSize).clamp(0.0, 1.0);
+
+  int weightValue;
+  if (!shape.isBubble && fontSize < 36) {
+    // Free text over varying artwork tones can skew stroke-width sampling;
+    // keep body free-text weight consistent unless it is a large title/shout.
+    weightValue = 500;
+  } else if (strokeRatio >= 0.17) {
+    weightValue = 900;
+  } else if (strokeRatio >= 0.12) {
+    weightValue = 700;
+  } else if (strokeRatio <= 0.072) {
+    weightValue = 400;
+  } else {
+    weightValue = 500;
+  }
+
+  TextStyleKind styleKind;
+  if (weightValue >= 700) {
+    styleKind = TextStyleKind.bold;
+  } else if (!shape.isBubble || (block.vertical && strokeRatio <= 0.085)) {
+    styleKind = TextStyleKind.serif;
+  } else {
+    styleKind = TextStyleKind.sans;
+  }
+
+  var hasOutline = false;
+  int? outlineColor;
+  var outlineWidthRatio = 0.0;
+  if (ringTotal >= 20 && ringContrast >= ringTotal * 0.45 && ringRs.isNotEmpty) {
+    ringRs.sort();
+    ringGs.sort();
+    ringBs.sort();
+    final mid = ringRs.length ~/ 2;
+    hasOutline = true;
+    outlineColor = (ringRs[mid] << 16) | (ringGs[mid] << 8) | ringBs[mid];
+    outlineWidthRatio = 0.18;
+  }
+
+  return OriginalTextStyle(
+    weightValue: weightValue,
+    styleKind: styleKind,
+    hasOutline: hasOutline,
+    outlineColor: outlineColor,
+    outlineWidthRatio: outlineWidthRatio,
+  );
 }

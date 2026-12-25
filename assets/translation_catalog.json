@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-25",
+  "presets": [
+    { "name": "Google 翻译（免 Key）", "kind": "google", "url": "", "model": "" },
+    { "name": "OpenAI", "kind": "openai", "url": "https://api.openai.com/v1", "model": "" },
+    { "name": "Claude", "kind": "anthropic", "url": "https://api.anthropic.com", "model": "" },
+    { "name": "Gemini", "kind": "gemini", "url": "https://generativelanguage.googleapis.com", "model": "gemini-flash-latest" },
+    { "name": "xAI (Grok)", "kind": "openai", "url": "https://api.x.ai/v1", "model": "" },
+    { "name": "Mistral", "kind": "openai", "url": "https://api.mistral.ai/v1", "model": "" },
+    { "name": "DeepSeek", "kind": "openai", "url": "https://api.deepseek.com/v1", "model": "deepseek-chat" },
+    { "name": "通义千问", "kind": "openai", "url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen-plus" },
+    { "name": "智谱 GLM", "kind": "openai", "url": "https://open.bigmodel.cn/api/paas/v4", "model": "" },
+    { "name": "Kimi", "kind": "openai", "url": "https://api.moonshot.cn/v1", "model": "" },
+    { "name": "豆包（火山引擎）", "kind": "openai", "url": "https://ark.cn-beijing.volces.com/api/v3", "model": "" },
+    { "name": "腾讯混元", "kind": "openai", "url": "https://api.hunyuan.cloud.tencent.com/v1", "model": "" },
+    { "name": "百度千帆", "kind": "openai", "url": "https://qianfan.baidubce.com/v2", "model": "" },
+    { "name": "讯飞星火", "kind": "openai", "url": "https://spark-api-open.xf-yun.com/v1", "model": "" },
+    { "name": "MiniMax（国内）", "kind": "openai", "url": "https://api.minimaxi.com/v1", "model": "" },
+    { "name": "MiniMax（国际）", "kind": "openai", "url": "https://api.minimax.io/v1", "model": "" },
+    { "name": "零一万物", "kind": "openai", "url": "https://api.lingyiwanwu.com/v1", "model": "" },
+    { "name": "阶跃星辰", "kind": "openai", "url": "https://api.stepfun.com/v1", "model": "" },
+    { "name": "百川智能", "kind": "openai", "url": "https://api.baichuan-ai.com/v1", "model": "" },
+    { "name": "硅基流动", "kind": "openai", "url": "https://api.siliconflow.cn/v1", "model": "" },
+    { "name": "魔搭 ModelScope", "kind": "openai", "url": "https://api-inference.modelscope.cn/v1", "model": "" },
+    { "name": "OpenRouter", "kind": "openai", "url": "https://openrouter.ai/api/v1", "model": "" },
+    { "name": "Groq", "kind": "openai", "url": "https://api.groq.com/openai/v1", "model": "" },
+    { "name": "Cerebras", "kind": "openai", "url": "https://api.cerebras.ai/v1", "model": "" },
+    { "name": "Together AI", "kind": "openai", "url": "https://api.together.xyz/v1", "model": "" },
+    { "name": "Fireworks AI", "kind": "openai", "url": "https://api.fireworks.ai/inference/v1", "model": "" },
+    { "name": "NVIDIA NIM", "kind": "openai", "url": "https://integrate.api.nvidia.com/v1", "model": "" },
+    { "name": "Ollama（本机）", "kind": "openai", "url": "http://127.0.0.1:11434/v1", "model": "" },
+    { "name": "LM Studio（本机）", "kind": "openai", "url": "http://127.0.0.1:1234/v1", "model": "" },
+    { "name": "自定义（OpenAI 兼容）", "kind": "openai", "url": "", "model": "" }
+  ],
+  "rules": [
+    {
+      "pattern": "deepseek[-_]?v?\\d+(\\.\\d+)?[-_]?flash",
+      "tier": "recommended",
+      "score": 106,
+      "note": "速度快 · 中文对白自然度极佳 · 费用低 · 并发按账号动态限流"
+    },
+    {
+      "pattern": "deepseek[-_]?v?\\d+(\\.\\d+)?[-_]?pro",
+      "tier": "quality",
+      "score": 86,
+      "note": "速度偏慢 · 长独白与剧情润色极佳 · 费用中高 · 适合后台整章翻译"
+    },
+    {
+      "pattern": "deepseek[-_]?chat",
+      "tier": "recommended",
+      "score": 100,
+      "note": "速度较快 · 中文自然度优秀 · 费用低 · 并发按账号动态限流"
+    },
+    {
+      "pattern": "gemini[-_]?\\d+(\\.\\d+)?[-_]?flash[-_]?lite",
+      "tier": "recommended",
+      "score": 102,
+      "note": "速度极快 · 效果良好 · 费用极低（有免费层） · 免费层有频次/日配额"
+    },
+    {
+      "pattern": "gemini[-_]?\\d+(\\.\\d+)?[-_]?flash|gemini[-_]?flash[-_]?latest",
+      "tier": "recommended",
+      "score": 104,
+      "note": "速度快 · 效果优秀 · 费用低（有免费层） · 关闭思考后约 1.5~3s/页"
+    },
+    {
+      "pattern": "gemini[-_]?\\d+(\\.\\d+)?[-_]?pro|gemini[-_]?pro[-_]?latest",
+      "tier": "quality",
+      "score": 84,
+      "note": "速度偏慢 · 效果极佳 · 费用较高 · 免费层限额很严"
+    },
+    {
+      "pattern": "gpt[-_]?\\d+(\\.\\d+)?[-_]?(mini|nano)",
+      "tier": "recommended",
+      "score": 96,
+      "note": "速度快 · 效果优秀 · 费用低 · 按账户等级限流（TPM/RPM）"
+    },
+    {
+      "pattern": "claude.*haiku",
+      "tier": "recommended",
+      "score": 93,
+      "note": "速度快 · 效果良好 · 费用中低 · 按账号等级限流"
+    },
+    {
+      "pattern": "claude.*sonnet",
+      "tier": "quality",
+      "score": 82,
+      "note": "速度中 · 译文自然度极佳 · 费用中高 · 按账号等级限流"
+    },
+    {
+      "pattern": "claude.*opus",
+      "tier": "quality",
+      "score": 74,
+      "note": "速度慢 · 效果顶级 · 费用很高 · 并发限制较严"
+    },
+    {
+      "pattern": "qwen.*(flash|turbo|plus)",
+      "tier": "recommended",
+      "score": 94,
+      "note": "速度快 · 效果良好 · 费用低 · 按账号等级限流"
+    },
+    {
+      "pattern": "glm[-_]?\\d+(\\.\\d+)?[-_]?(flash|air)",
+      "tier": "recommended",
+      "score": 94,
+      "note": "速度快 · 效果良好 · 免费/极低价 · 免费版有并发限制"
+    },
+    {
+      "pattern": "kimi[-_]?k\\d+|moonshot",
+      "tier": "recommended",
+      "score": 90,
+      "note": "速度较快 · 中文润色好 · 费用低至中 · 按平台等级限流"
+    }
+  ]
+}

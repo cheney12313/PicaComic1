@@ -58,4 +58,27 @@ void main() {
     expect(ranked.last.tier, ModelTier.unavailable);
     expect(ranked.last.note, contains('HTTP 404'));
   });
+
+  test('supports DeepSeek 4.1 flash/pro and version-aware ranking for future models', () {
+    final ranked = rankModelsForTranslation([
+      'gemini-2.5-flash',
+      'gemini-3.8-flash',
+      'deepseek-v4.1-flash',
+      'deepseek-v4.1-pro',
+      'deepseek-chat',
+    ]);
+
+    final byId = {for (final item in ranked) item.id: item};
+    expect(byId['deepseek-v4.1-flash']!.tier, ModelTier.recommended);
+    expect(byId['deepseek-v4.1-pro']!.tier, ModelTier.quality);
+    expect(byId['gemini-3.8-flash']!.tier, ModelTier.recommended);
+    expect(
+      byId['gemini-3.8-flash']!.score,
+      greaterThan(byId['gemini-2.5-flash']!.score),
+    );
+    expect(
+      byId['deepseek-v4.1-flash']!.score,
+      greaterThan(byId['deepseek-chat']!.score),
+    );
+  });
 }

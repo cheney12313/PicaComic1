@@ -122,6 +122,7 @@ class LetteringBlock {
     this.forceStroke = false,
     this.clearLeftPx,
     this.clearRightPx,
+    this.originalStyle = const OriginalTextStyle(),
   });
 
   final BlockRegion region;
@@ -136,6 +137,9 @@ class LetteringBlock {
   /// free-text block so widening never runs onto artwork. Null means unmeasured.
   final double? clearLeftPx;
   final double? clearRightPx;
+
+  /// Sampled visual style of the original lettering (weight, family, outline).
+  final OriginalTextStyle originalStyle;
 }
 
 /// Complete layout for one block.
@@ -152,6 +156,8 @@ class BlockTypeset {
     required this.textColor,
     required this.backgroundColor,
     required this.strokeColor,
+    this.fontWeightValue = 500,
+    this.styleKind = TextStyleKind.sans,
   });
 
   final List<PlacedGlyph> glyphs;
@@ -168,6 +174,8 @@ class BlockTypeset {
   final int textColor;
   final int backgroundColor;
   final int strokeColor;
+  final int fontWeightValue;
+  final TextStyleKind styleKind;
 }
 
 /// Page-level layout result.
@@ -496,9 +504,10 @@ int readableStrokeColor(int textColor, int background) {
 
 const _lineHeightFactor = 1.2;
 const _verticalColPitchFactor = 1.25;
-const _defaultMarginRatio = 0.35;
-const _tightMarginRatio = 0.15;
-const _shoutRatio = 1.3;
+const _defaultMarginRatio = 0.20;
+const _tightMarginRatio = 0.08;
+const _freeTextMarginRatio = 0.02;
+const _shoutRatio = 1.18;
 const _overflowTriggerRatio = 0.8;
 
 /// Lays out all [blocks] on a page of size `[pageWidth] x [pageHeight]`.
@@ -538,8 +547,8 @@ PageTypeset layoutPage(
       tokens: tokens,
       shape: shape,
       vertical: vertical,
-      maxFontSize: origSize,
-      marginRatio: _defaultMarginRatio,
+      maxFontSize: shape.isBubble ? origSize * 1.12 : origSize * 1.18,
+      marginRatio: shape.isBubble ? _defaultMarginRatio : _freeTextMarginRatio,
       measure: measure,
       useVerticalQuoteForms: useVerticalQuoteForms,
     );
@@ -574,11 +583,11 @@ PageTypeset layoutPage(
       continue;
     }
     var isShout = wb.origFontSize >= pageFontSize * _shoutRatio;
-    var desired = isShout
-        ? math.min(wb.fit, wb.origFontSize)
-        : math.min(wb.fit, pageFontSize);
+    var isSmall = wb.origFontSize <= pageFontSize * 0.82;
+    var targetSize = (isShout || isSmall) ? wb.origFontSize : pageFontSize;
+    var desired = math.min(wb.fit, targetSize);
 
-    if (!isShout && wb.fit < pageFontSize) {
+    if (!isShout && !isSmall && wb.fit < pageFontSize) {
       var tightFit = _findMaxFit(
         tokens: wb.tokens,
         shape: wb.shape,
@@ -654,19 +663,20 @@ PageTypeset layoutPage(
       continue;
     }
 
-    // Free-text block: only widen a narrow vertical box set horizontally when
-    // the original rect fits smaller than 0.8 * pageFontSize, widening only as
-    // much as needed and never entering artwork ink or neighbour rects.
+    // Free-text block: maximize use of the original text region (tight margin,
+    // up to 1.18x origFontSize when translation is shorter) and avoid taking
+    // extra space outside the original box unless strictly necessary.
     var layoutShape = wb.shape;
     var fit = wb.fit;
+    var freeTarget = math.max(minFontSize, wb.origFontSize * 1.15);
     var rect = wb.input.region.rect;
     if (!wb.vertical &&
         rect.height > rect.width * 1.2 &&
-        fit < pageFontSize * _overflowTriggerRatio) {
+        fit < wb.origFontSize * 0.65) {
       var (widened, widenedFit) = _widenFreeTextIfNeeded(
         wb: wb,
-        targetSize: math.min(wb.origFontSize, pageFontSize),
-        minAccept: pageFontSize * _overflowTriggerRatio,
+        targetSize: wb.origFontSize,
+        minAccept: wb.origFontSize * 0.65,
         pageWidth: pageWidth,
         obstacles: obstacles,
         measure: measure,
@@ -678,17 +688,14 @@ PageTypeset layoutPage(
       }
     }
 
-    var isShout = wb.origFontSize >= pageFontSize * _shoutRatio;
-    var desired = isShout
-        ? math.min(fit, wb.origFontSize)
-        : math.min(fit, pageFontSize);
+    var desired = math.min(fit, freeTarget);
     if (desired >= minFontSize) {
       var placed = _layoutInShape(
         tokens: wb.tokens,
         shape: layoutShape,
         vertical: wb.vertical,
         fontSize: desired,
-        marginRatio: 0.08,
+        marginRatio: _freeTextMarginRatio,
         measure: measure,
         useVerticalQuoteForms: useVerticalQuoteForms,
         strictKinsoku: true,
@@ -704,7 +711,7 @@ PageTypeset layoutPage(
     var ts = _layoutOverflowingBlock(
       wb: wb,
       shapeOverride: layoutShape,
-      startSize: math.max(minFontSize, math.min(pageFontSize, wb.origFontSize)),
+      startSize: freeTarget,
       minFontSize: minFontSize,
       pageWidth: pageWidth,
       pageHeight: pageHeight,
@@ -748,9 +755,12 @@ BlockTypeset _buildTypeset(
   double fontSize, {
   required bool overflowed,
 }) {
+  var origStyle = wb.input.originalStyle;
   var bg = wb.input.shape.backgroundColor;
   var textColor = readableTextColor(wb.input.region.foreground, bg);
-  var strokeColor = readableStrokeColor(textColor, bg);
+  var strokeColor = origStyle.hasOutline && origStyle.outlineColor != null
+      ? origStyle.outlineColor!
+      : readableStrokeColor(textColor, bg);
 
   var useLineBacking = wb.input.useLineBacking;
   var backingRects = <LayoutRect>[];
@@ -765,8 +775,10 @@ BlockTypeset _buildTypeset(
 
   var isFreeText = !wb.input.shape.isBubble;
   var forceStroke = wb.input.forceStroke;
-  var needsStroke =
-      overflowed || forceStroke || (isFreeText && !useLineBacking);
+  var needsStroke = origStyle.hasOutline ||
+      overflowed ||
+      forceStroke ||
+      (isFreeText && !useLineBacking);
   var strokeWidth = 0.0;
   if (forceStroke) {
     strokeWidth = fontSize * 0.22;
@@ -774,6 +786,9 @@ BlockTypeset _buildTypeset(
     strokeWidth = fontSize * 0.16;
   } else if (isFreeText && !useLineBacking) {
     strokeWidth = fontSize * 0.14;
+  }
+  if (origStyle.hasOutline && origStyle.outlineWidthRatio > 0) {
+    strokeWidth = math.max(strokeWidth, fontSize * origStyle.outlineWidthRatio);
   }
 
   return BlockTypeset(
@@ -788,6 +803,8 @@ BlockTypeset _buildTypeset(
     textColor: textColor,
     backgroundColor: bg,
     strokeColor: strokeColor,
+    fontWeightValue: origStyle.weightValue,
+    styleKind: origStyle.styleKind,
   );
 }
 

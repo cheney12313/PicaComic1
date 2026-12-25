@@ -7,6 +7,7 @@ import 'package:pica_comic/foundation/cache_manager.dart';
 import 'package:pica_comic/foundation/image_manager.dart';
 import 'package:pica_comic/foundation/log.dart';
 
+import 'font_store.dart';
 import 'model_store.dart';
 import 'ocr_engine.dart';
 import 'ocr_types.dart';
@@ -30,11 +31,48 @@ enum PageTranslationState {
   failed,
 }
 
+/// Fine-grained pipeline stage while a page is being translated.
+enum PageTranslationStage {
+  checkingCache('读取缓存中...'),
+  decoding('解码图片中...'),
+  ocr('识别文字中...'),
+  translating('AI 翻译中...'),
+  rendering('嵌字合成中...'),
+  done('翻译完成'),
+  noText('无需翻译'),
+  failed('翻译失败');
+
+  const PageTranslationStage(this.label);
+
+  final String label;
+}
+
 class PageTranslationStatus {
-  const PageTranslationStatus(this.state, [this.message]);
+  const PageTranslationStatus(
+    this.state, [
+    this.message,
+    this.stage,
+    this.progress,
+    this.detail,
+  ]);
 
   final PageTranslationState state;
   final String? message;
+  final PageTranslationStage? stage;
+
+  /// Stage progress in `0.0..1.0` while [state] is [PageTranslationState.working].
+  final double? progress;
+
+  /// Optional extra context such as `(12 块)`.
+  final String? detail;
+
+  String get stageLabel {
+    if (stage == null) return '翻译处理中...';
+    if (detail != null && detail!.isNotEmpty) {
+      return '${stage!.label} $detail';
+    }
+    return stage!.label;
+  }
 }
 
 /// Why page translation cannot run at all right now.
@@ -138,6 +176,15 @@ class PageTranslationService extends ChangeNotifier {
   final _statuses = <String, PageTranslationStatus>{};
   final _running = <String, Future<Uint8List>>{};
   final _translating = <String, Future<StoredPage>>{};
+  final _japaneseChapters = <String>{};
+
+  static String _chapterKeyOf(String pageKey) {
+    final at = pageKey.lastIndexOf('@');
+    if (at > 0) return pageKey.substring(0, at);
+    final slash = pageKey.lastIndexOf('/');
+    if (slash > 0) return pageKey.substring(0, slash);
+    return pageKey;
+  }
 
   static bool? _supported;
 
@@ -162,7 +209,7 @@ class PageTranslationService extends ChangeNotifier {
   /// Version of the rendered-image format. Bumping this invalidates cached
   /// rendered PNGs so pages are redrawn with the new lettering without running
   /// OCR or translation requests again.
-  static const renderVersion = 2;
+  static const renderVersion = 5;
 
   /// Key of a page's saved translation in [store]. It takes the target
   /// language, the service and the prompt into account: another of any of them
@@ -313,6 +360,7 @@ class PageTranslationService extends ChangeNotifier {
     late final Future<Uint8List> started;
     started = _translate(
       original,
+      pageKey,
       storeKey,
       renderKey,
       mode: mode,
@@ -327,6 +375,7 @@ class PageTranslationService extends ChangeNotifier {
 
   Future<Uint8List> _translate(
     Uint8List original,
+    String pageKey,
     String storeKey,
     String renderKey, {
     required TranslationLetteringMode mode,
@@ -335,16 +384,43 @@ class PageTranslationService extends ChangeNotifier {
   }) async {
     var redo = _redo.contains(storeKey);
     var round = _rounds[storeKey];
+    _setStatus(
+      storeKey,
+      const PageTranslationStatus(
+        PageTranslationState.working,
+        null,
+        PageTranslationStage.checkingCache,
+        0.08,
+      ),
+    );
     var rendered = redo ? null : await CacheManager().findCache(renderKey);
     if (rendered != null) {
       _setStatus(
-          storeKey, const PageTranslationStatus(PageTranslationState.done));
+        storeKey,
+        const PageTranslationStatus(
+          PageTranslationState.done,
+          null,
+          PageTranslationStage.done,
+          1.0,
+        ),
+      );
       return File(rendered).readAsBytes();
     }
     _setStatus(
-        storeKey, const PageTranslationStatus(PageTranslationState.working));
+      storeKey,
+      const PageTranslationStatus(
+        PageTranslationState.working,
+        null,
+        PageTranslationStage.decoding,
+        0.16,
+      ),
+    );
 
     var page = await decodePage(original);
+    var ocrMs = 0;
+    var translateMs = 0;
+    var lineCount = 0;
+    var blockCount = 0;
     try {
       var stored = store.get(storeKey);
       String? failure;
@@ -354,7 +430,17 @@ class PageTranslationService extends ChangeNotifier {
           // once.
           stored = await (_translating[storeKey] ??= () async {
             try {
-              var result = await _recognizeAndTranslate(page);
+              var result = await _recognizeAndTranslate(
+                page,
+                pageKey: pageKey,
+                storeKey: storeKey,
+                onMetrics: (o, t, l, b) {
+                  ocrMs = o;
+                  translateMs = t;
+                  lineCount = l;
+                  blockCount = b;
+                },
+              );
               store.put(storeKey, result);
               _redo.remove(storeKey);
               return result;
@@ -371,14 +457,46 @@ class PageTranslationService extends ChangeNotifier {
       }
       var failed = failure == null
           ? null
-          : PageTranslationStatus(PageTranslationState.failed, failure);
+          : PageTranslationStatus(
+              PageTranslationState.failed,
+              failure,
+              PageTranslationStage.failed,
+            );
       if (stored.blocks.isEmpty) {
         _setStatus(
-            storeKey,
-            failed ??
-                const PageTranslationStatus(PageTranslationState.noText));
+          storeKey,
+          failed ??
+              const PageTranslationStatus(
+                PageTranslationState.noText,
+                null,
+                PageTranslationStage.noText,
+                1.0,
+              ),
+        );
         return original;
       }
+
+      _setStatus(
+        storeKey,
+        const PageTranslationStatus(
+          PageTranslationState.working,
+          null,
+          PageTranslationStage.rendering,
+          0.88,
+        ),
+      );
+      Map<TextStyleKind, String?>? styleFonts;
+      try {
+        styleFonts = await FontStore.instance.prepareForStyles(
+          TextStyleKind.values,
+          autoDownload: settings.autoDownloadFonts,
+          customAssignments: settings.customFonts,
+        );
+      } catch (_) {
+        styleFonts = null;
+      }
+
+      var renderTiming = RenderTiming();
       var bytes = await renderTranslatedPage(
         page.image,
         _scaled(stored, page.image.width, page.image.height),
@@ -386,6 +504,17 @@ class PageTranslationService extends ChangeNotifier {
         mode: mode,
         orientation: orientation,
         targetLanguageCode: targetCode,
+        styleFontFamilies: styleFonts,
+        timing: renderTiming,
+      );
+      Log.info(
+        'Perf/Translation',
+        'ocr ${ocrMs}ms, translate ${translateMs}ms, '
+            'erase ${renderTiming.eraseMs}ms, '
+            'layout ${renderTiming.layoutMs}ms, '
+            'encode ${renderTiming.encodeMs}ms '
+            '($lineCount lines, ${blockCount == 0 ? stored.blocks.length : blockCount} blocks, '
+            '${settings.activeProvider?.model ?? '-'})',
       );
       if (failed != null) {
         _setStatus(storeKey, failed);
@@ -395,32 +524,61 @@ class PageTranslationService extends ChangeNotifier {
       if (_rounds[storeKey] != round) return bytes;
       await CacheManager().writeCache(renderKey, bytes, _renderedLifetime);
       _setStatus(
-          storeKey, const PageTranslationStatus(PageTranslationState.done));
+        storeKey,
+        const PageTranslationStatus(
+          PageTranslationState.done,
+          null,
+          PageTranslationStage.done,
+          1.0,
+        ),
+      );
       return bytes;
     } finally {
       page.dispose();
     }
   }
 
-  Future<StoredPage> _recognizeAndTranslate(DecodedPage page) async {
+  Future<StoredPage> _recognizeAndTranslate(
+    DecodedPage page, {
+    required String pageKey,
+    required String storeKey,
+    void Function(int ocrMs, int translateMs, int lines, int blocks)? onMetrics,
+  }) async {
     var problem = this.problem;
     if (problem != null) {
       throw TranslationException(TranslationFailure.other, problem.name);
     }
     var width = page.image.width, height = page.image.height;
     var target = settings.target;
+    _setStatus(
+      storeKey,
+      const PageTranslationStatus(
+        PageTranslationState.working,
+        null,
+        PageTranslationStage.ocr,
+        0.35,
+      ),
+    );
     var watch = Stopwatch()..start();
     var recognized = await readText(page, models.paths);
     var ocrMs = watch.elapsedMilliseconds;
-    // 整页有没有假名决定这一页是不是日文：是的话，纯汉字的句子（「大丈夫」）
-    // 也要翻，不能当成中文跳过。
-    var sourceIsJapanese = looksJapanese(recognized.map((block) => block.text));
+    // 整页或同章之前页出现过假名，即判定为日文漫画：纯汉字或仅残余 1~2 个汉字的
+    // 句子（「大丈夫」「無題」等）也要送翻，不能误判为中文跳过。
+    var chapterKey = _chapterKeyOf(pageKey);
+    var pageHasKana = looksJapanese(recognized.map((block) => block.text));
+    if (pageHasKana) {
+      _japaneseChapters.add(chapterKey);
+    }
+    var sourceIsJapanese = pageHasKana || _japaneseChapters.contains(chapterKey);
     var blocks = [
       for (var block in recognized)
         if (!alreadyIn(block.text, target, sourceIsJapanese: sourceIsJapanese))
           block,
     ];
-    if (blocks.isEmpty) return StoredPage(width, height, const []);
+    if (blocks.isEmpty) {
+      onMetrics?.call(ocrMs, 0, 0, 0);
+      return StoredPage(width, height, const []);
+    }
 
     // 同一页里重复出现的台词（拟声词、同一句话）只发一次：省 token，
     // 也免得模型把两条相同的内容合并成一条、导致返回条数对不上。
@@ -437,14 +595,20 @@ class PageTranslationService extends ChangeNotifier {
       slots.add(slot);
     }
 
+    _setStatus(
+      storeKey,
+      PageTranslationStatus(
+        PageTranslationState.working,
+        null,
+        PageTranslationStage.translating,
+        0.65,
+        '(${blocks.length} 块)',
+      ),
+    );
     watch.reset();
     var translations = await _translateLines(unique, target);
-    // 用 Perf/ 前缀：release 包只有这类日志会输出到 logcat。
-    Log.info(
-        'Perf/Translation',
-        'ocr ${ocrMs}ms, translate ${watch.elapsedMilliseconds}ms '
-        '(${unique.length} lines, ${blocks.length} blocks, '
-        '${settings.activeProvider?.model ?? '-'})');
+    var translateMs = watch.elapsedMilliseconds;
+    onMetrics?.call(ocrMs, translateMs, unique.length, blocks.length);
     return StoredPage(width, height, [
       for (var i = 0; i < blocks.length; i++)
         // A model may hand a line back unchanged; that needs no plate.
@@ -499,9 +663,12 @@ class PageTranslationService extends ChangeNotifier {
   /// half-page requests come back in about half the time.
   Future<List<String>> _translateLines(
       List<String> lines, TargetLanguage target) {
-    var translator = Translator(settings.activeProvider!,
-        systemPrompt: settings.prompt);
-    const splitAbove = 14;
+    var translator = Translator(
+      settings.activeProvider!,
+      systemPrompt: settings.prompt,
+      thinkingLevel: settings.thinkingLevel.token,
+    );
+    const splitAbove = 10;
     if (lines.length <= splitAbove) {
       return _limit(() => translator.translate(lines, target));
     }
@@ -580,6 +747,7 @@ class PageTranslationService extends ChangeNotifier {
     store.clear();
     _redo.clear();
     _statuses.clear();
+    _japaneseChapters.clear();
     notifyListeners();
   }
 }

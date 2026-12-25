@@ -338,23 +338,23 @@ void main() {
         () {
       // Map each recognized rect to (text, confidence).
       final map = <String, (String, double)>{
-        // Bubble 1 (class 1): mean of kept lines >= 0.5 -> kept; line2 (< 0.4)
+        // Bubble 1 (class 1): mean of kept lines >= 0.5 -> kept; line2 (< 0.28)
         // excluded from text but its rect remains in block.lines!
         '20,20,180,50': ('Hello', 0.85),
-        '20,55,180,85': ('noise', 0.35),
+        '20,55,180,85': ('noise', 0.22),
         '20,90,180,120': ('world', 0.80),
         // Bubble 2 (class 1): mean < 0.5 -> dropped.
         '220,20,380,50': ('Bad bubble', 0.45),
         // Class 2 inside bubble 3: treated as bubbleText (0.55 >= 0.5 -> kept).
         '420,20,580,50': ('Inside bubble', 0.55),
-        // Class 2 outside every bubble: 0.65 < 0.7 -> dropped.
-        '20,220,180,250': ('Low free', 0.65),
-        // Class 2 outside every bubble: 0.75 >= 0.7 -> kept.
-        '220,220,380,250': ('Good free', 0.75),
-        // Extra line outside bubbles: 0.70 < 0.75 -> dropped.
-        '20,420,180,450': ('Low extra', 0.70),
-        // Extra line inside bubble 4: 0.80 >= 0.75 -> kept.
-        '220,420,380,450': ('Good extra', 0.80),
+        // Class 2 outside every bubble: 0.48 < 0.55 -> dropped.
+        '20,220,180,250': ('Low free', 0.48),
+        // Class 2 outside every bubble: 0.60 >= 0.55 -> kept.
+        '220,220,380,250': ('Good free', 0.60),
+        // Extra line outside bubbles: 0.50 < 0.58 -> dropped.
+        '20,420,180,450': ('Low extra', 0.50),
+        // Extra line inside bubble 4: 0.62 >= 0.58 -> kept.
+        '220,420,380,450': ('Good extra', 0.62),
         // Whole-block fallback (no DB lines): kept.
         '420,420,580,460': ('Whole box', 0.70),
         // Punctuation only: dropped by isWorthTranslating.

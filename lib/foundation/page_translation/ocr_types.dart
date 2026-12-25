@@ -103,3 +103,53 @@ class TextBlock {
   /// Enclosing speech bubble box when detected by the bubble model.
   final PixelRect? bubble;
 }
+
+/// Visual font family category inferred from original comic lettering.
+enum TextStyleKind {
+  /// Standard gothic/sans-serif dialogue.
+  sans('黑体（常规对白）'),
+
+  /// Heavy/bold lettering for shouts and emphasis.
+  bold('粗黑体（喊叫/强调）'),
+
+  /// Serif/Mincho lettering for narration, captions, and inner monologue.
+  serif('宋体（旁白/独白）');
+
+  const TextStyleKind(this.label);
+
+  final String label;
+
+  static TextStyleKind fromToken(Object? token) => switch (token) {
+        'bold' => TextStyleKind.bold,
+        'serif' => TextStyleKind.serif,
+        _ => TextStyleKind.sans,
+      };
+}
+
+/// Style properties sampled from the original comic lettering pixels so the
+/// translated lettering matches the original weight, typeface family, and
+/// outline as closely as possible.
+class OriginalTextStyle {
+  const OriginalTextStyle({
+    this.weightValue = 500,
+    this.styleKind = TextStyleKind.sans,
+    this.hasOutline = false,
+    this.outlineColor,
+    this.outlineWidthRatio = 0.0,
+  });
+
+  /// CSS-style font weight (400, 500, 700, 900).
+  final int weightValue;
+
+  /// Inferred typeface category.
+  final TextStyleKind styleKind;
+
+  /// True when a distinct contrasting outline ring surrounds the original ink.
+  final bool hasOutline;
+
+  /// Detected outline colour as 0xRRGGBB when [hasOutline] is true.
+  final int? outlineColor;
+
+  /// Outline stroke width relative to font size (e.g. 0.16..0.24).
+  final double outlineWidthRatio;
+}

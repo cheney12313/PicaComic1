@@ -24,6 +24,8 @@ class ComicImage extends StatefulWidget {
         Map<String, String>? headers,
         int? cacheWidth,
         int? cacheHeight,
+        this.translating = false,
+        this.translationPageKey,
       }
   ): image = ResizeImage.resizeIfNeeded(cacheWidth, cacheHeight, image),
   assert(cacheWidth == null || cacheWidth > 0),
@@ -60,6 +62,10 @@ class ComicImage extends StatefulWidget {
   final Color? color;
 
   final bool isAntiAlias;
+
+  final bool translating;
+
+  final String? translationPageKey;
 
   static void clear() => _ComicImageState.clear();
 
@@ -362,20 +368,11 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
         width: width,
         height: height??300,
         child: Center(
-          child: SizedBox(
-            width: 24,
-            height: 24,
-            child: CircularProgressIndicator(
-              backgroundColor: brightness == Brightness.dark
-                  ? Colors.white24
-                  : Colors.black12,
-              strokeWidth: 3,
-              value: (_loadingProgress != null &&
-                  _loadingProgress!.expectedTotalBytes!=null &&
-                  _loadingProgress!.expectedTotalBytes! != 0)
-                  ?_loadingProgress!.cumulativeBytesLoaded / _loadingProgress!.expectedTotalBytes!
-                  :0,
-            ),
+          child: _ReaderLoadingIndicator(
+            event: _loadingProgress,
+            translating: widget.translating,
+            translationPageKey: widget.translationPageKey,
+            darkBackground: brightness == Brightness.dark,
           ),
         ),
       );

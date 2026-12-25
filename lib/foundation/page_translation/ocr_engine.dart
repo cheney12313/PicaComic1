@@ -139,9 +139,9 @@ class OcrEngine {
 
   /// Confidence thresholds for the bubble-first pipeline.
   static const bubbleBlockMinConfidence = 0.5;
-  static const freeTextMinConfidence = 0.7;
-  static const extraBlockMinConfidence = 0.75;
-  static const lineTextMinConfidence = 0.4;
+  static const freeTextMinConfidence = 0.55;
+  static const extraBlockMinConfidence = 0.58;
+  static const lineTextMinConfidence = 0.28;
 
   /// Returns and clears the first bubble-detector fallback warning, if any.
   String? takeWarning() {

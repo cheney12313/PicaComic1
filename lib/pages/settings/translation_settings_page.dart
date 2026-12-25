@@ -1,8 +1,11 @@
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:pica_comic/components/components.dart';
 import 'package:pica_comic/foundation/app.dart';
+import 'package:pica_comic/foundation/page_translation/font_store.dart';
 import 'package:pica_comic/foundation/page_translation/model_catalog.dart';
 import 'package:pica_comic/foundation/page_translation/model_store.dart';
+import 'package:pica_comic/foundation/page_translation/ocr_types.dart';
 import 'package:pica_comic/foundation/page_translation/page_translation_service.dart';
 import 'package:pica_comic/foundation/page_translation/translation_settings.dart';
 import 'package:pica_comic/foundation/page_translation/translator.dart';
@@ -50,11 +53,17 @@ class _TranslationSettingsPageState extends State<TranslationSettingsPage> {
   ModelStore get models => ModelStore.instance;
   PageTranslationService get service => PageTranslationService.instance;
 
+  bool _refreshingCatalog = false;
+
   @override
   void initState() {
     super.initState();
     settings.addListener(_changed);
     models.addListener(_changed);
+    ModelCatalog.instance.ensureLoaded().then((_) {
+      ModelCatalog.instance.refreshIfStale();
+      if (mounted) setState(() {});
+    });
   }
 
   @override
@@ -144,6 +153,36 @@ class _TranslationSettingsPageState extends State<TranslationSettingsPage> {
               },
             ),
           ),
+          ListTile(
+            leading: const Icon(Icons.psychology_outlined),
+            title: Text('思考深度'.tl),
+            subtitle: Text('通用控制，自动适配 Gemini / OpenAI 兼容 / Claude，不支持时自动忽略'.tl),
+            trailing: DropdownButton<TranslationThinkingLevel>(
+              value: settings.thinkingLevel,
+              underline: const SizedBox(),
+              items: [
+                for (final level in TranslationThinkingLevel.values)
+                  DropdownMenuItem(
+                    value: level,
+                    child: Text(level.label.tl),
+                  ),
+              ],
+              onChanged: (value) {
+                if (value != null) settings.setThinkingLevel(value);
+              },
+            ),
+          ),
+          ListTile(
+            leading: const Icon(Icons.font_download_outlined),
+            title: Text('译文字体'.tl),
+            subtitle: Text(
+              settings.autoDownloadFonts
+                  ? '按原文样式自动下载 · 支持本地导入'.tl
+                  : '仅使用已下载/本地字体或系统默认'.tl,
+            ),
+            trailing: const Icon(Icons.arrow_right),
+            onTap: () => context.to(() => const _TranslationFontsPage()),
+          ),
           const Divider(),
           ListTile(title: Text('翻译服务'.tl)),
           for (var provider in settings.providers) _buildProvider(provider),
@@ -151,6 +190,21 @@ class _TranslationSettingsPageState extends State<TranslationSettingsPage> {
             leading: const Icon(Icons.add),
             title: Text('添加翻译服务'.tl),
             onTap: _addProvider,
+          ),
+          ListTile(
+            leading: const Icon(Icons.sync),
+            title: Text('更新模型目录'.tl),
+            subtitle: Text(
+              '当前目录：${ModelCatalog.instance.updatedAt}（用于预设与新模型排序）'.tl,
+            ),
+            trailing: _refreshingCatalog
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.refresh),
+            onTap: _refreshingCatalog ? null : _refreshCatalog,
           ),
           const Divider(),
           ListTile(
@@ -281,13 +335,32 @@ class _TranslationSettingsPageState extends State<TranslationSettingsPage> {
     );
   }
 
+  Future<void> _refreshCatalog() async {
+    setState(() => _refreshingCatalog = true);
+    try {
+      final err = await ModelCatalog.instance.refreshFromNetwork();
+      if (!mounted) return;
+      if (err == null) {
+        showToast(
+          message: '模型目录已更新（${ModelCatalog.instance.updatedAt}）'.tl,
+        );
+      } else {
+        showToast(message: '更新失败：$err');
+      }
+    } finally {
+      if (mounted) setState(() => _refreshingCatalog = false);
+    }
+  }
+
   Future<void> _addProvider() async {
+    await ModelCatalog.instance.ensureLoaded();
+    if (!mounted) return;
     var preset = await showDialog<TranslatorPreset>(
       context: context,
       builder: (context) => SimpleDialog(
         title: Text('添加翻译服务'.tl),
         children: [
-          for (var preset in translatorPresets)
+          for (var preset in ModelCatalog.instance.presets)
             SimpleDialogOption(
               onPressed: () => Navigator.of(context).pop(preset),
               child: Column(
@@ -676,7 +749,27 @@ class _ModelPickerDialogState extends State<_ModelPickerDialog> {
         ? ranked
         : ranked.where((m) => m.id.toLowerCase().contains(_query)).toList();
     return AlertDialog(
-      title: Text('选择模型'.tl),
+      title: Row(
+        children: [
+          Expanded(child: Text('选择模型'.tl)),
+          IconButton(
+            icon: const Icon(Icons.sync, size: 20),
+            tooltip: '更新模型目录'.tl,
+            onPressed: () async {
+              final err = await ModelCatalog.instance.refreshFromNetwork();
+              if (!mounted) return;
+              if (err == null) {
+                setState(() {});
+                showToast(
+                  message: '模型目录已更新（${ModelCatalog.instance.updatedAt}）'.tl,
+                );
+              } else {
+                showToast(message: '更新失败：$err');
+              }
+            },
+          ),
+        ],
+      ),
       content: SizedBox(
         width: 480,
         height: 460,
@@ -821,6 +914,239 @@ class _ModelPickerDialogState extends State<_ModelPickerDialog> {
           onPressed: () => Navigator.of(context).pop(),
           child: Text('取消'.tl),
         ),
+      ],
+    );
+  }
+}
+
+/// Settings subpage for managing auto-downloaded open-source CJK fonts and
+/// locally imported `.ttf`/`.otf` fonts.
+class _TranslationFontsPage extends StatefulWidget {
+  const _TranslationFontsPage();
+
+  @override
+  State<_TranslationFontsPage> createState() => _TranslationFontsPageState();
+}
+
+class _TranslationFontsPageState extends State<_TranslationFontsPage> {
+  final _progress = <TextStyleKind, double>{};
+  TranslationSettings get settings => TranslationSettings.instance;
+  FontStore get store => FontStore.instance;
+
+  @override
+  void initState() {
+    super.initState();
+    settings.addListener(_changed);
+  }
+
+  @override
+  void dispose() {
+    settings.removeListener(_changed);
+    super.dispose();
+  }
+
+  void _changed() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _download(TextStyleKind kind) async {
+    setState(() => _progress[kind] = 0.0);
+    final err = await store.downloadBuiltIn(
+      kind,
+      onProgress: (received, total) {
+        if (!mounted) return;
+        setState(() {
+          _progress[kind] = total > 0 ? (received / total).clamp(0.0, 1.0) : 0.0;
+        });
+      },
+    );
+    if (!mounted) return;
+    setState(() => _progress.remove(kind));
+    if (err != null) {
+      showToast(message: '字体下载失败：$err');
+    } else {
+      showToast(message: '字体已下载并启用'.tl);
+    }
+  }
+
+  Future<void> _importLocalFont() async {
+    try {
+      const group = XTypeGroup(
+        label: '字体文件',
+        extensions: ['ttf', 'otf'],
+      );
+      final file = await openFile(acceptedTypeGroups: [group]);
+      if (file == null) return;
+      final entry = await store.importLocalFont(file.path);
+      if (!mounted) return;
+      setState(() {});
+      showToast(message: '已导入字体：${entry.fileName}');
+    } catch (e) {
+      if (mounted) showToast(message: '导入失败：$e');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final localFonts = store.listLocalFonts();
+    return Scaffold(
+      appBar: Appbar(title: Text('译文字体'.tl)),
+      body: ListView(
+        children: [
+          SwitchListTile(
+            secondary: const Icon(Icons.cloud_download_outlined),
+            title: Text('按原文样式自动下载字体'.tl),
+            subtitle: Text(
+              '根据原图字重/气泡自动按需下载开源中文字体（中国大陆镜像优先，下载失败自动回退系统字体）'.tl,
+            ),
+            value: settings.autoDownloadFonts,
+            onChanged: settings.setAutoDownloadFonts,
+          ),
+          const Divider(),
+          ListTile(
+            title: Text(
+              '内置开源字体'.tl,
+              style: TextStyle(
+                color: context.colorScheme.primary,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          for (final preset in FontStore.builtInPresets) _buildPresetTile(preset),
+          const Divider(),
+          ListTile(
+            title: Text(
+              '本地字体（.ttf / .otf）'.tl,
+              style: TextStyle(
+                color: context.colorScheme.primary,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            trailing: FilledButton.tonalIcon(
+              onPressed: _importLocalFont,
+              icon: const Icon(Icons.add, size: 18),
+              label: Text('导入字体'.tl),
+            ),
+          ),
+          if (localFonts.isEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+              child: Text(
+                '尚未导入本地字体。导入后可为黑体/粗黑体/宋体分别指定自定义字体。'.tl,
+                style: TextStyle(
+                  fontSize: 13,
+                  color: context.colorScheme.outline,
+                ),
+              ),
+            )
+          else ...[
+            for (final entry in localFonts)
+              ListTile(
+                leading: const Icon(Icons.text_fields),
+                title: Text(entry.fileName),
+                subtitle: Text('${_megabytes(entry.sizeBytes)} MB'),
+                trailing: IconButton(
+                  icon: const Icon(Icons.delete_outline),
+                  tooltip: '删除'.tl,
+                  onPressed: () async {
+                    for (final kind in TextStyleKind.values) {
+                      if (settings.customFontFor(kind) == entry.fileName) {
+                        settings.setCustomFont(kind, null);
+                      }
+                    }
+                    await store.deleteLocalFont(entry.fileName);
+                    if (mounted) setState(() {});
+                  },
+                ),
+              ),
+            const Divider(),
+            ListTile(
+              title: Text(
+                '按样式指定本地字体'.tl,
+                style: TextStyle(
+                  color: context.colorScheme.primary,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            for (final kind in TextStyleKind.values)
+              ListTile(
+                title: Text(kind.label.tl),
+                trailing: DropdownButton<String?>(
+                  value: localFonts.any(
+                          (f) => f.fileName == settings.customFontFor(kind))
+                      ? settings.customFontFor(kind)
+                      : null,
+                  underline: const SizedBox(),
+                  items: [
+                    DropdownMenuItem<String?>(
+                      value: null,
+                      child: Text('跟随内置/系统'.tl),
+                    ),
+                    for (final f in localFonts)
+                      DropdownMenuItem<String?>(
+                        value: f.fileName,
+                        child: Text(f.fileName),
+                      ),
+                  ],
+                  onChanged: (val) => settings.setCustomFont(kind, val),
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPresetTile(BuiltInFontPreset preset) {
+    final downloaded = store.isBuiltInDownloaded(preset.kind);
+    final downloading =
+        store.isDownloading(preset.kind) || _progress.containsKey(preset.kind);
+    final size = store.builtInFileSize(preset.kind);
+    final pct = _progress[preset.kind];
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ListTile(
+          leading: Icon(
+            downloaded ? Icons.check_circle_outline : Icons.font_download_outlined,
+            color: downloaded ? context.colorScheme.primary : null,
+          ),
+          title: Text(preset.displayName.tl),
+          subtitle: Text(
+            downloading
+                ? (pct != null && pct > 0
+                    ? '下载中 ${(pct * 100).round()}%'
+                    : '下载中...')
+                : downloaded
+                    ? '已下载（${size != null ? '${_megabytes(size)} MB' : preset.approxSizeLabel}）'
+                    : '未下载（${preset.approxSizeLabel}）',
+          ),
+          trailing: downloading
+              ? const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : downloaded
+                  ? TextButton(
+                      onPressed: () async {
+                        await store.deleteBuiltIn(preset.kind);
+                        if (mounted) setState(() {});
+                      },
+                      child: Text('删除'.tl),
+                    )
+                  : FilledButton.tonal(
+                      onPressed: () => _download(preset.kind),
+                      child: Text('下载'.tl),
+                    ),
+        ),
+        if (downloading)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: LinearProgressIndicator(value: pct != null && pct > 0 ? pct : null),
+          ),
       ],
     );
   }
